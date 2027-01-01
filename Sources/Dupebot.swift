@@ -304,6 +304,8 @@ struct ScanStatus: View {
 struct RestoreSheet: View {
     @EnvironmentObject private var model: Library
     @Environment(\.dismiss) private var dismiss
+    // Until something is restored here, the status and the issues are still those of the last scan.
+    @State private var restored = false
     private var cleanups: [(date: Date, files: [Relocation])] {
         Dictionary(grouping: model.moves, by: \.date).map { ($0.key, $0.value) }.sorted { $0.date > $1.date }
     }
@@ -325,23 +327,23 @@ struct RestoreSheet: View {
                                 }.help(move.file.path)
                                 Spacer()
                                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([move.destination]) }
-                                Button("Restore") { model.restore([move]) }
+                                Button("Restore") { restored = true; model.restore([move]) }
                             }.controlSize(.small).padding(.vertical, 2)
                         }
                     } header: {
                         HStack {
-                            Text(cleanup.date.formatted(date: .abbreviated, time: .shortened) + "   ·   \(cleanup.files.count == 1 ? "1 file" : "\(cleanup.files.count) files")   ·   \(bytes(cleanup.files.reduce(0) { $0 &+ $1.file.size }))")
+                            Text(cleanup.date.formatted(date: .abbreviated, time: .shortened) + "   ·   \(cleanup.files.count == 1 ? "1 file" : "\(cleanup.files.count.formatted()) files")   ·   \(bytes(cleanup.files.reduce(0) { $0 &+ $1.file.size }))")
                             Spacer()
-                            if cleanup.files.count > 1 { Button("Restore All \(cleanup.files.count)") { model.restore(cleanup.files) }.controlSize(.small) }
+                            if cleanup.files.count > 1 { Button("Restore All \(cleanup.files.count)") { restored = true; model.restore(cleanup.files) }.controlSize(.small) }
                         }.padding(.vertical, 3)
                     }
                 }
             }.disabled(model.busy).overlay { if model.moving { ProgressView() } }
-            if let issue = model.errors.last {
+            if restored, !model.moving, let issue = model.errors.last {
                 Text(verbatim: issue.message).font(.callout).foregroundStyle(.orange).lineLimit(2)
             }
             HStack {
-                Text(model.status).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                if restored && !model.moving { Text(model.status).font(.callout).foregroundStyle(.secondary).lineLimit(1) }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }

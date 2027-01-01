@@ -379,7 +379,7 @@ struct DeletionReview: Identifiable {
                 self.updatePages(Set(moved.map { $0.file.id }), restoring: false)
                 self.moves = Journal.latest(self.moves + moved)
                 self.errors = problems
-                self.status = "\(moved.count) moved   ·   \(self.page.visible.count) sets in view"
+                self.status = "\(moved.count.formatted()) moved   ·   \(self.page.visible.count.formatted()) sets in view"
                 if !left.isEmpty { self.deletionReview = DeletionReview(files: left, trashed: moved.count) }
             }
         }
@@ -437,8 +437,8 @@ struct DeletionReview: Identifiable {
                 self.forget(done)
                 // A copy is a new file, which the results on screen don't know.
                 let stale = self.updatePages(Set(restored.map { $0.file.id }), restoring: true) || copied > 0 && self.page.scanned
-                self.status = ["\(restored.count) restored", copied > 0 ? "\(copied) also left where they were moved" : "",
-                               stale ? "Scan again to refresh" : self.page.scanned ? "\(self.page.visible.count) sets in view" : ""]
+                self.status = ["\(restored.count.formatted()) restored", copied > 0 ? "\(copied.formatted()) also left where they were moved" : "",
+                               stale ? "Scan again to refresh" : self.page.scanned ? "\(self.page.visible.count.formatted()) sets in view" : ""]
                     .filter { !$0.isEmpty }.joined(separator: "   ·   ")
             }
         }
