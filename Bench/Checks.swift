@@ -30,6 +30,24 @@ import Foundation
         } catch { precondition(Cleanup.current(file)) }
         let unavailable = ScannerEngine().run(roots: [folder.appendingPathComponent("missing").path], mode: .exact)
         precondition(!unavailable.errors.isEmpty)
+        try hidden(folder.appendingPathComponent("Hidden"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
+    }
+
+    static func put(_ url: URL, _ text: String) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url, options: .withoutOverwriting)
+    }
+
+    static func hidden(_ folder: URL) throws {
+        // Finder hides ~/Library with a flag, not a leading dot.
+        var library = folder.appendingPathComponent("Library")
+        try put(folder.appendingPathComponent("Fern.txt"), "moss")
+        try put(library.appendingPathComponent("Fern.txt"), "moss")
+        var values = URLResourceValues()
+        values.isHidden = true
+        try library.setResourceValues(values)
+        precondition(ScannerEngine().run(roots: [folder.path], mode: .exact).groups.isEmpty, "scanned a hidden folder")
+        precondition(ScannerEngine().run(roots: [library.path], mode: .exact).count == 1, "skipped a hidden folder chosen as root")
     }
 }

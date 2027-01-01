@@ -107,7 +107,8 @@ final class ScannerEngine {
                     let start = 24 + Int(ref.attr_dataoffset)
                     guard start >= 0, ref.attr_length > 1, start + Int(ref.attr_length) <= length else { fail(folder); continue }
                     let bytes = UnsafeRawBufferPointer(start: p.advanced(by: start), count: Int(ref.attr_length)-1)
-                    if bytes[0] == 46 { continue }
+                    let flags = p.loadUnaligned(fromByteOffset: 56, as: UInt32.self)
+                    if bytes[0] == 46 || flags & UInt32(UF_HIDDEN) != 0 { continue }
                     guard let name = String(bytes: bytes, encoding: .utf8) else { fail(folder); continue }
                     let path = prefix + name
                     if options.ignored.contains(path) { continue }
@@ -117,7 +118,6 @@ final class ScannerEngine {
                     let size = p.loadUnaligned(fromByteOffset: 68, as: Int64.self)
                     if size < max(1, options.minimum) { continue }
                     if !options.extensions.isEmpty && options.extensions.contains((name as NSString).pathExtension.lowercased()) { continue }
-                    let flags = p.loadUnaligned(fromByteOffset: 56, as: UInt32.self)
                     if flags & UInt32(SF_DATALESS) != 0 { fail(path); continue }
                     let id = Identity(device: p.loadUnaligned(fromByteOffset: 32, as: Int32.self),
                                       inode: p.loadUnaligned(fromByteOffset: 60, as: UInt64.self))
