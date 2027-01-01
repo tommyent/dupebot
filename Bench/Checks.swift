@@ -1,6 +1,6 @@
-import Foundation
+import AppKit
 
-// swiftc -swift-version 5 -parse-as-library Sources/{Scanner,Media,Cleanup,Library}.swift Bench/Checks.swift -o .build/checks && .build/checks
+// swiftc -swift-version 5 -parse-as-library Sources/{Scanner,Media,Cleanup,Library,Review}.swift Bench/Checks.swift -o .build/checks && .build/checks
 @main struct Checks {
     @MainActor static func main() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("Sample")
@@ -48,6 +48,7 @@ import Foundation
         try fallback(folder.appendingPathComponent("Fallback"))
         try memory(folder.appendingPathComponent("Memory"))
         try aliases(folder.appendingPathComponent("Aliases"))
+        arrows()
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -180,6 +181,20 @@ import Foundation
         try FileManager.default.moveItem(at: keeper.url, to: folder.appendingPathComponent("Moved"))
         blocked(allowed)
         print("Trash cancellation, volume, mode, protection, missing and same-stat changed keeper passed")
+    }
+
+    @MainActor static func arrows() {
+        // Left and right change the file, except while typing, in a sheet or with a modifier held.
+        func offset(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], _ responder: NSResponder? = nil, sheet: Bool = false) -> Int? {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags.union([.function, .numericPad]),
+                timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+            return ArrowKeys.offset(event, responder: responder, sheet: sheet)
+        }
+        precondition(offset(123) == -1 && offset(124) == 1 && offset(124, [], NSView()) == 1 && offset(124, .capsLock) == 1)
+        precondition(offset(125) == nil && offset(126) == nil, "took the list's own arrows")
+        precondition(offset(124, [], NSTextView()) == nil, "took an arrow from a text field")
+        precondition(offset(124, [], sheet: true) == nil, "took an arrow from a sheet")
+        for flag in [NSEvent.ModifierFlags.command, .option, .control, .shift] { precondition(offset(124, flag) == nil) }
     }
 
     static func memory(_ folder: URL) throws {

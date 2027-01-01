@@ -70,17 +70,6 @@ struct FileReview: View {
                     }.padding(.vertical, 5).tag(set.id).id(set.id)
                 }.listStyle(.inset).focused($focused)
                 .onChange(of: selection) { id in if let id { reader.scrollTo(id) } }
-                // The native list consumes horizontal arrows before onMoveCommand.
-                .background {
-                    if focused {
-                        Group {
-                            Button("Previous file") { positions[row.id] = position - 1 }
-                                .keyboardShortcut(.leftArrow, modifiers: []).disabled(position == 0)
-                            Button("Next file") { positions[row.id] = position + 1 }
-                                .keyboardShortcut(.rightArrow, modifiers: []).disabled(position + 1 == row.items.count)
-                        }.hidden()
-                    }
-                }
             }.frame(minWidth: 158, idealWidth: 212, maxWidth: 240)
             Divider()
             VStack(spacing: 8) {
@@ -139,11 +128,18 @@ struct FileReview: View {
                 if model.mode != .apps { controls(row, file) }
             }.frame(minWidth: 355, maxWidth: .infinity).padding(.horizontal, 12).padding(.vertical, 8)
         }
+        .background(ArrowKeys(step: step))
         .onAppear { selection = row.id; focused = true }
         .onChange(of: rows.first?.id) { _ in
             if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
         }
         .onChange(of: file.id) { _ in if preview != nil { preview = file.url } }
+    }
+
+    private func step(_ offset: Int) {
+        guard let row = rows.first(where: { $0.id == selection }) ?? rows.first else { return }
+        let next = min(positions[row.id] ?? 0, row.items.count - 1) + offset
+        if row.items.indices.contains(next) { positions[row.id] = next }
     }
 
     @ViewBuilder private func actions(_ file: Item) -> some View {
@@ -175,6 +171,49 @@ struct FileReview: View {
                 }.disabled(count == 0).buttonStyle(.borderedProminent)
             }
         }.controlSize(.small)
+    }
+}
+
+// The native list consumes horizontal arrows, and hidden shortcut buttons stopped firing after a rescan.
+// So read them before the window does, but only in this window and never from text fields or sheets.
+struct ArrowKeys: NSViewRepresentable {
+    let step: (Int) -> Void
+
+    static func offset(_ event: NSEvent, responder: NSResponder?, sheet: Bool) -> Int? {
+        guard !sheet, !(responder is NSText),
+              event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) else { return nil }
+        switch event.keyCode {
+        case 123: return -1
+        case 124: return 1
+        default: return nil
+        }
+    }
+
+    func makeNSView(context: Context) -> Watcher { Watcher() }
+    func updateNSView(_ view: Watcher, context: Context) { view.step = step }
+    static func dismantleNSView(_ view: Watcher, coordinator: ()) { view.stop() }
+
+    final class Watcher: NSView {
+        var step: (Int) -> Void = { _ in }
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, let window = self.window, event.window === window,
+                      let offset = ArrowKeys.offset(event, responder: window.firstResponder, sheet: window.attachedSheet != nil)
+                else { return event }
+                self.step(offset)
+                return nil
+            }
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
     }
 }
 
