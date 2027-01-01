@@ -357,8 +357,11 @@ import ImageIO
         precondition(library.selected.count == 2, "a filter dropped the marks it hid")
         library.cleanup(to: review); settle(library)
         precondition(library.moves.map(\.file.name) == ["Moss.csv"], "moved a file that was not on screen")
-        library.setFilter(\.ext, "")
-        precondition(library.selected.count == 1 && library.page.visible.count == 1, "lost the other set's mark")
+        // That emptied the filtered list, but not the scan. One step shows what is left, and it can still be moved.
+        library.setFilter(\.kind, .document)
+        precondition(library.page.visible.isEmpty && library.status.hasSuffix("1 set left"), library.status)
+        library.showAll()
+        precondition(library.selected.count == 1 && library.page.visible.count == 1 && library.page.kind == .all, "lost the other set's mark")
         library.cleanup(to: review); settle(library)
         precondition(library.moves.count == 2 && library.selected.isEmpty && library.errors.isEmpty)
     }

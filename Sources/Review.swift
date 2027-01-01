@@ -105,8 +105,9 @@ struct FileReview: View {
                 ScrollViewReader { reader in
                     ScrollView(.horizontal) {
                         LazyHStack(spacing: 6) {
-                            ForEach(row.items.indices, id: \.self) { i in
-                                let member = row.items[i]
+                            // By file, not by position: otherwise the strip keeps drawing its old state once a copy is moved.
+                            ForEach(row.items) { member in
+                                let shown = member.id == file.id
                                 Button {
                                     model.page.positions[row.id] = member.id
                                     focused = true
@@ -121,10 +122,10 @@ struct FileReview: View {
                                         }.frame(width: 86, height: 41)
                                         Text(verbatim: member.name).lineLimit(1).truncationMode(.middle).font(.caption2)
                                     }.padding(5).frame(width: 98)
-                                        .background(i == position ? Color.accentColor.opacity(0.24) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
-                                        .overlay { if i == position { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor, lineWidth: 2) } }
+                                        .background(shown ? Color.accentColor.opacity(0.24) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                                        .overlay { if shown { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor, lineWidth: 2) } }
                                         .overlay(alignment: .topTrailing) { badge(member, decided: decided) }
-                                }.buttonStyle(.plain).help(member.path).id(member.id)
+                                }.buttonStyle(.plain).help(member.path)
                                     .contextMenu { actions(member) }
                             }
                         }

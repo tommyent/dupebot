@@ -236,6 +236,18 @@ struct DeletionReview: Identifiable {
         next.filter()
         page = next
     }
+    // Counts the whole scan, so the status stays true when a filter changes.
+    private var left: String {
+        let sets = page.totals[.all]?.count ?? 0
+        return "\(sets.formatted()) \(sets == 1 ? "set" : "sets") left"
+    }
+    func showAll() {
+        var next = page
+        next.search = ""; next.ext = ""; next.location = nil
+        next.kind = mode == .apps ? .app : .all
+        next.filter()
+        page = next
+    }
     @Published var scanner: Progress?
     @Published var moving = false
     @Published private(set) var moves: [Relocation]
@@ -379,7 +391,7 @@ struct DeletionReview: Identifiable {
                 self.updatePages(Set(moved.map { $0.file.id }), restoring: false)
                 self.moves = Journal.latest(self.moves + moved)
                 self.errors = problems
-                self.status = "\(moved.count.formatted()) moved   ·   \(self.page.visible.count.formatted()) sets in view"
+                self.status = "\(moved.count.formatted()) moved   ·   \(self.left)"
                 if !left.isEmpty { self.deletionReview = DeletionReview(files: left, trashed: moved.count) }
             }
         }
@@ -438,7 +450,7 @@ struct DeletionReview: Identifiable {
                 // A copy is a new file, which the results on screen don't know.
                 let stale = self.updatePages(Set(restored.map { $0.file.id }), restoring: true) || copied > 0 && self.page.scanned
                 self.status = ["\(restored.count.formatted()) restored", copied > 0 ? "\(copied.formatted()) also left where they were moved" : "",
-                               stale ? "Scan again to refresh" : self.page.scanned ? "\(self.page.visible.count.formatted()) sets in view" : ""]
+                               stale ? "Scan again to refresh" : self.page.scanned ? self.left : ""]
                     .filter { !$0.isEmpty }.joined(separator: "   ·   ")
             }
         }

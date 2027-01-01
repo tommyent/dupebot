@@ -209,11 +209,13 @@ struct FinderView: View {
     }
 
     private var empty: some View {
-        VStack(spacing: 12) {
+        // Sets go once one copy is left, so after a cleanup an empty list means the work is done.
+        let finished = model.page.scanned && !model.page.removed.isEmpty
+        return VStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 126, height: 126)
-            Text(model.roots.isEmpty ? "Drop folders here" : !model.errors.isEmpty ? "Items needing attention" : model.status.isEmpty ? "Ready to scan" : model.status.contains("scanned") ? "No matches found" : model.status)
+            Text(model.roots.isEmpty ? "Drop folders here" : !model.errors.isEmpty ? "Items needing attention" : finished ? "No duplicates left" : model.status.isEmpty ? "Ready to scan" : model.status.contains("scanned") ? "No matches found" : model.status)
                 .font(.title2.bold()).multilineTextAlignment(.center)
-            Text(model.roots.isEmpty ? "Choose folders on this Mac, an external drive or a mounted NAS." : model.errors.isEmpty ? "Use Scan to check the selected folders." : "Open the issues below to review details.")
+            Text(model.roots.isEmpty ? "Choose folders on this Mac, an external drive or a mounted NAS." : model.errors.isEmpty ? finished ? "Every set from this scan is down to one copy." : "Use Scan to check the selected folders." : "Open the issues below to review details.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
             if model.roots.isEmpty {
                 Button { model.choose(model.add) } label: { Label("Add Folders…", systemImage: "folder.badge.plus") }
@@ -246,7 +248,14 @@ struct FinderView: View {
                 }
             }.padding(12)
             if rows.isEmpty {
-                Text(model.page.search.isEmpty && model.page.ext.isEmpty && model.page.location == nil ? "No duplicates left here" : "No sets match these filters").frame(maxWidth: .infinity, maxHeight: .infinity)
+                let left = model.page.totals[model.mode == .apps ? .app : .all]?.count ?? 0
+                VStack(spacing: 12) {
+                    Text(model.page.search.isEmpty && model.page.ext.isEmpty && model.page.location == nil ? "No duplicates left here" : "No sets match these filters")
+                    if left > 0 {
+                        Button(left == 1 ? "Show the Other Set" : "Show the Other \(left) Sets") { model.showAll() }
+                            .controlSize(.large).buttonStyle(.borderedProminent)
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 FileReview(rows: rows, looking: $looking, editingFilter: editing != nil)
             }
