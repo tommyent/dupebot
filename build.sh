@@ -17,9 +17,6 @@ if [[ ${1:-} == --preview ]]; then
   plutil -replace CFBundleDisplayName -string 'Dupebot Review' "$app/Contents/Info.plist"
   plutil -replace CFBundleName -string 'Dupebot Review' "$app/Contents/Info.plist"
 fi
-if [[ -f .build/DeletionVolumes.plist ]]; then
-  /usr/libexec/PlistBuddy -c "Merge .build/DeletionVolumes.plist" "$app/Contents/Info.plist"
-fi
 xcrun actool Dupebot.icon --compile "$app/Contents/Resources" --app-icon Dupebot --minimum-deployment-target 13.0 --platform macosx --target-device mac --output-partial-info-plist .build/Icon.plist
 # With a real identity in SIGN_IDENTITY, macOS keeps the folder permissions you gave an earlier build.
 codesign --force ${SIGN_IDENTITY:+--options=runtime} -s "${SIGN_IDENTITY:--}" "$app"

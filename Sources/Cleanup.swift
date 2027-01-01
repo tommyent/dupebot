@@ -82,8 +82,9 @@ struct TrashRefusal: Error, Identifiable {
 }
 
 enum Cleanup {
-    // The private preview carries exact volume identifiers. Other builds fail closed.
-    static let approved = Set(Bundle.main.object(forInfoDictionaryKey: "DeletionVolumes") as? [String] ?? [])
+    // Drives without a Trash where a file may be deleted for good, after a second confirmation. None unless this Mac lists
+    // them: defaults write com.tommyent.dupebot DeletionVolumes -array <volume UUID or server/share>
+    static let approved = Set(UserDefaults.standard.stringArray(forKey: "DeletionVolumes") ?? [])
 
     static func volume(_ file: Item) -> String? {
         var info = statfs()
