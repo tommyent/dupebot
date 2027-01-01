@@ -1,6 +1,7 @@
 import SwiftUI
 import ImageIO
 import QuickLookThumbnailing
+import QuickLookUI
 import UniformTypeIdentifiers
 
 struct DeletionSheet: View {
@@ -46,17 +47,17 @@ private func reveal(_ file: Item) {
 struct FileReview: View {
     @EnvironmentObject private var model: Library
     let rows: [Cluster]
-    @Binding var preview: URL?
+    @Binding var looking: Bool
     let editingFilter: Bool
     private var selection: Identity? { model.page.active }
     @FocusState private var focused: Bool
 
     var body: some View {
-        let index = rows.firstIndex { $0.id == selection } ?? 0
-        let row = rows[index]
-        let position = row.items.firstIndex { $0.id == model.page.positions[row.id] } ?? 0
-        let file = row.items[position]
+        let (row, file) = model.page.current ?? (rows[0], rows[0].items[0])
+        let index = rows.firstIndex { $0.id == row.id } ?? 0
+        let position = row.items.firstIndex { $0.id == file.id } ?? 0
         let kind = model.page.readOnly ? row.kind : Kind.classify(file)
+        let decided = row.items.contains { model.selected.contains($0.id) }
         return HStack(spacing: 0) {
             ScrollViewReader { reader in
                 List(rows, selection: Binding(get: { selection }, set: { value in
@@ -65,7 +66,7 @@ struct FileReview: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: set.items[0].name).lineLimit(1).truncationMode(.middle)
                         let count = set.items.lazy.filter { model.selected.contains($0.id) }.count
-                        Text(model.canMove ? "\(count) of \(set.items.count) selected" : "\(set.items.count) matches")
+                        Text(count > 0 ? "Keep \(set.items.count - count), remove \(count)" : model.mode == .exact ? "\(set.items.count) copies" : "\(set.items.count) matches")
                             .font(.caption).foregroundStyle(.secondary)
                         if model.mode == .exact && model.canMove {
                             Text("\(bytes(set.bytes - set.items[0].size)) in extra copies")
@@ -97,7 +98,7 @@ struct FileReview: View {
                         if kind != .app { Text(bytes(file.size)) }
                         Text(Date(timeIntervalSince1970: Double(file.modified.tv_sec)), style: .date)
                         Spacer()
-                        Button("Quick Look") { preview = file.url }
+                        Button("Quick Look") { looking = true }
                         Button("Show in Finder") { reveal(file) }
                     }.controlSize(.small).font(.caption)
                 }.help(file.path)
@@ -122,13 +123,7 @@ struct FileReview: View {
                                     }.padding(5).frame(width: 98)
                                         .background(i == position ? Color.accentColor.opacity(0.24) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
                                         .overlay { if i == position { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor, lineWidth: 2) } }
-                                        .overlay(alignment: .topTrailing) {
-                                            if model.selected.contains(member.id) {
-                                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, .blue)
-                                            } else if model.isProtected(member) {
-                                                Image(systemName: "lock.fill").foregroundStyle(.green)
-                                            }
-                                        }
+                                        .overlay(alignment: .topTrailing) { badge(member, decided: decided) }
                                 }.buttonStyle(.plain).help(member.path).id(member.id)
                                     .contextMenu { actions(member) }
                             }
@@ -140,51 +135,76 @@ struct FileReview: View {
                 if model.canMove { controls(row, file) }
             }.frame(minWidth: 355, maxWidth: .infinity).padding(.horizontal, 12).padding(.vertical, 8)
         }
-        .background(ArrowKeys(step: step))
+        .background(ArrowKeys(step: step, turn: turn))
         .onAppear {
             if !editingFilter { focused = true }
         }
-        .onChange(of: file.id) { _ in if preview != nil { preview = file.url } }
     }
 
     private func step(_ offset: Int) {
-        guard let row = rows.first(where: { $0.id == selection }) ?? rows.first else { return }
-        guard !model.busy else { return }
-        let position = row.items.firstIndex { $0.id == model.page.positions[row.id] } ?? 0
+        guard !model.busy, let (row, file) = model.page.current else { return }
+        let position = row.items.firstIndex { $0.id == file.id } ?? 0
         if offset == 0 {
-            preview = preview == nil ? row.items[position].url : nil
+            looking.toggle()
         } else if row.items.indices.contains(position + offset) {
             model.page.positions[row.id] = row.items[position + offset].id
         }
     }
 
+    private func turn(_ offset: Int) {
+        guard !model.busy, let row = model.page.current?.row, let index = rows.firstIndex(where: { $0.id == row.id }),
+              rows.indices.contains(index + offset) else { return }
+        model.page.active = rows[index + offset].id
+    }
+
     @ViewBuilder private func actions(_ file: Item) -> some View {
         Button("Show in Finder") { reveal(file) }
-        Button("Quick Look") { preview = file.url }
+        Button("Quick Look") {
+            if let row = model.page.current?.row { model.page.positions[row.id] = file.id }
+            looking = true
+        }
+    }
+
+    // What happens to each copy, once a set has a decision.
+    @ViewBuilder private func badge(_ file: Item, decided: Bool) -> some View {
+        if model.selected.contains(file.id) {
+            Image(systemName: "minus.circle.fill").foregroundStyle(.white, .red)
+        } else if model.isProtected(file) {
+            Image(systemName: "lock.fill").foregroundStyle(.green)
+        } else if decided {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.white, .green)
+        }
     }
 
     private func controls(_ row: Cluster, _ file: Item) -> some View {
+        let removing = model.selected.contains(file.id), locked = model.isProtected(file)
         let others = row.items.filter { $0.id != file.id }
         let last = others.allSatisfy { model.selected.contains($0.id) }
-        let count = others.filter { !model.isProtected($0) }.count
+        let done = !removing && others.allSatisfy { model.selected.contains($0.id) || model.isProtected($0) }
+        let choice = Picker("This copy", selection: Binding(get: { removing }, set: { on in
+            // Never mark the last copy: every set keeps at least one.
+            if !on { model.selected.remove(file.id) } else if !last && !locked { model.selected.insert(file.id) }
+            focused = true
+        })) {
+            Text("Keep").tag(false)
+            Text("Remove").tag(true)
+        }.pickerStyle(.segmented).fixedSize().disabled(last || locked)
+            .help(locked ? "In a folder you always keep" : last ? "The only copy you’re keeping" : "What to do with the copy shown above")
         return HStack {
-            Toggle(model.isProtected(file) ? "Protected" : last ? "Keep" : "Select", isOn: Binding(
-                get: { model.selected.contains(file.id) },
-                set: { on in
-                    if on { model.selected.insert(file.id) } else { model.selected.remove(file.id) }
+            // The smallest window has no room for the label beside all three buttons.
+            ViewThatFits(in: .horizontal) { choice; choice.labelsHidden() }
+            Spacer(minLength: 0)
+            if row.items.contains(where: { model.selected.contains($0.id) }) {
+                Button("Keep All") {
+                    model.selected.subtract(row.items.map(\.id))
                     focused = true
-                }
-            )).disabled(last || model.isProtected(file))
-            Spacer()
-            Button("Reset set") {
-                model.selected.subtract(row.items.map(\.id))
-                focused = true
-            }.disabled(!row.items.contains { model.selected.contains($0.id) })
+                }.fixedSize()
+            }
             if model.mode == .exact {
-                Button(count == 1 ? "Keep this, select 1 other" : "Keep this, select \(count) others") {
+                Button(removing ? "Keep This One Instead" : "Keep Only This Copy") {
                     model.keep(file, in: row)
                     focused = true
-                }.disabled(count == 0).buttonStyle(.borderedProminent)
+                }.fixedSize().disabled(done).help("Keeps the copy shown above and marks the others in this set to remove")
             }
         }.controlSize(.small)
     }
@@ -192,8 +212,10 @@ struct FileReview: View {
 
 // The native list consumes horizontal arrows, and hidden shortcut buttons stopped firing after a rescan.
 // So read them before the window does, but only in this window and never from text fields or sheets.
+// Quick Look has its own window. It uses left and right itself, but up and down don't always reach the list from there.
 struct ArrowKeys: NSViewRepresentable {
     let step: (Int) -> Void
+    let turn: (Int) -> Void
 
     static func offset(_ event: NSEvent, responder: NSResponder?, sheet: Bool) -> Int? {
         guard !sheet, !(responder is NSText),
@@ -206,12 +228,19 @@ struct ArrowKeys: NSViewRepresentable {
         }
     }
 
+    static func sets(_ event: NSEvent, responder: NSResponder?) -> Int? {
+        guard !(responder is NSText),
+              event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) else { return nil }
+        return event.keyCode == 125 ? 1 : event.keyCode == 126 ? -1 : nil
+    }
+
     func makeNSView(context: Context) -> Watcher { Watcher() }
-    func updateNSView(_ view: Watcher, context: Context) { view.step = step }
+    func updateNSView(_ view: Watcher, context: Context) { view.step = step; view.turn = turn }
     static func dismantleNSView(_ view: Watcher, coordinator: ()) { view.stop() }
 
     final class Watcher: NSView {
         var step: (Int) -> Void = { _ in }
+        var turn: (Int) -> Void = { _ in }
         private var monitor: Any?
 
         override func viewDidMoveToWindow() {
@@ -219,6 +248,11 @@ struct ArrowKeys: NSViewRepresentable {
             stop()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                if let self, let panel = event.window as? QLPreviewPanel {
+                    guard let offset = ArrowKeys.sets(event, responder: panel.firstResponder) else { return event }
+                    self.turn(offset)
+                    return nil
+                }
                 guard let self, let window = self.window, event.window === window,
                       let offset = ArrowKeys.offset(event, responder: window.firstResponder, sheet: window.attachedSheet != nil)
                 else { return event }

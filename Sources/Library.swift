@@ -1,5 +1,5 @@
 import SwiftUI
-import QuickLook
+import AudioToolbox
 
 extension Mode {
     var title: String {
@@ -35,6 +35,14 @@ extension Mode {
         case .apps: "Finds apps sharing a bundle ID. Review in Finder."
         }
     }
+}
+
+// Finder's own sounds. macOS plays them at the alert volume, and not at all when interface sounds are turned off.
+func playSound(_ name: String) {
+    let folder = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/finder/"
+    var id: SystemSoundID = 0
+    guard AudioServicesCreateSystemSoundID(URL(fileURLWithPath: folder + name + ".aif") as CFURL, &id) == noErr else { return }
+    AudioServicesPlaySystemSoundWithCompletion(id) { AudioServicesDisposeSystemSoundID(id) }
 }
 
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
@@ -95,6 +103,14 @@ struct ScanPage {
 
     var readOnly: Bool { kind == .app || kind == .folder }
 
+    // The set and the copy on screen. The strip, the preview and Quick Look all follow these.
+    var current: (row: Cluster, file: Item)? {
+        guard let row = visible.first(where: { $0.id == active }) ?? visible.first else { return nil }
+        return (row, row.items.first { $0.id == positions[row.id] } ?? row.items[0])
+    }
+    // Only what is on screen can be moved. Marks in sets that a filter hides wait until they show again.
+    var marked: [Item] { selected.isEmpty ? [] : visible.flatMap(\.items).filter { selected.contains($0.id) } }
+
     mutating func filter() {
         let suffix = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
         let root = location.map(pathKey)
@@ -108,7 +124,6 @@ struct ScanPage {
             }
         }
         if !visible.contains(where: { $0.id == active }) { active = visible.first?.id }
-        selected.formIntersection(visible.lazy.flatMap { $0.items.map(\.id) })
     }
 
     mutating func rebuild() {
@@ -144,8 +159,9 @@ struct ScanPage {
             }
         }
         filter()
+        selected.formIntersection(groups.lazy.flatMap { $0.items.map(\.id) })
         // Cleanup in another mode can move the copy a set was going to keep. Ask again for that set.
-        for row in visible where row.items.allSatisfy({ selected.contains($0.id) }) {
+        for row in groups where row.items.allSatisfy({ selected.contains($0.id) }) {
             selected.subtract(row.items.map(\.id))
         }
         if let previous, old != active, !visible.isEmpty {
@@ -216,7 +232,6 @@ struct DeletionReview: Identifiable {
     func setFilter<T>(_ key: WritableKeyPath<ScanPage, T>, _ value: T) {
         var next = page
         next[keyPath: key] = value
-        next.selected.removeAll()
         next.filter()
         page = next
     }
@@ -285,7 +300,8 @@ struct DeletionReview: Identifiable {
                 self.page.positions = self.page.positions.filter { previous.contains($0.key) }
                 self.page.rebuild()
                 self.errors = result.errors.map { Issue(file: nil, message: $0) }
-                self.status = "\(result.count.formatted()) scanned   ·   \(sorted.count.formatted()) \(sorted.count == 1 ? "group" : "groups")   ·   \(elapsed)"
+                let sets = self.page.totals[method == .apps ? .app : .all]?.count ?? 0
+                self.status = "\(result.count.formatted()) scanned   ·   \(sets.formatted()) \(sets == 1 ? "set" : "sets")   ·   \(elapsed)"
                 if automatic && sorted.contains(where: { $0.items.contains { !previous.contains($0.id) } }) {
                     NSApp.requestUserAttention(.informationalRequest)
                 }
@@ -299,9 +315,11 @@ struct DeletionReview: Identifiable {
     }
     func select(_ rows: [Cluster], newest: Bool) {
         guard canMove, mode == .exact else { return }
-        var ids = Set<Identity>()
+        var ids = selected.subtracting(rows.flatMap { $0.items.map(\.id) })
         for row in rows {
-            let keeper = row.items.first(where: isProtected) ?? (newest ? row.items.last! : row.items[0])
+            // Finder gives a copy its original's date. Among equally new files keep the shortest name, not "Fern copy".
+            let latest = row.items.last!.modified.tv_sec
+            let keeper = row.items.first(where: isProtected) ?? (newest ? row.items.first { $0.modified.tv_sec == latest }! : row.items[0])
             for file in row.items where file.id != keeper.id && !isProtected(file) { ids.insert(file.id) }
         }
         selected = ids
@@ -325,7 +343,7 @@ struct DeletionReview: Identifiable {
                 pairs.append((item, keep))
             }
         }
-        guard pairs.count == selected.count, !pairs.isEmpty else { return }
+        guard pairs.count == page.marked.count, !pairs.isEmpty else { return }
         let exact = mode == .exact
         moving = true; monitoring = false
         let jobs = pairs
@@ -340,6 +358,7 @@ struct DeletionReview: Identifiable {
                     failures.append(Issue(file: file.url, message: error.localizedDescription))
                 }
             }
+            if destination == nil && !completed.isEmpty { playSound("move to trash") }
             self.finish(completed, failures: failures, undo: false, refused: refused)
         }
     }
@@ -365,6 +384,7 @@ struct DeletionReview: Identifiable {
                 catch { skipped.append(Issue(file: refusal.file.url, message: error.localizedDescription)) }
             }
             let failures = skipped, removed = deleted
+            if !removed.isEmpty { playSound("empty trash") }
             DispatchQueue.main.async {
                 self.updatePages(removed, restoring: false)
                 self.errors += failures
@@ -410,8 +430,8 @@ struct DeletionReview: Identifiable {
             self.moving = false
             let ids = Set(records.map { $0.file.id })
             let changes = undo ? Set(self.moves.map { $0.file.id }).subtracting(ids) : ids
+            if !undo { self.selected.subtract(self.page.marked.map(\.id)) }
             let stale = self.updatePages(changes, restoring: undo)
-            self.selected.removeAll()
             let count = undo ? self.moves.count - records.count : records.count
             self.moves = undo ? records : self.moves + records
             self.errors = failures

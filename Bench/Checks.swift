@@ -56,6 +56,9 @@ import AppKit
         try vector(folder.appendingPathComponent("Vector"))
         try opened(folder.appendingPathComponent("Opened"))
         arrows()
+        try mixed(folder.appendingPathComponent("Mixed"))
+        try ties(folder.appendingPathComponent("Ties"))
+        try marks(folder.appendingPathComponent("Marks"))
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
@@ -305,6 +308,53 @@ import AppKit
         precondition(library.status.contains("Scan again"), "said the saved results were current: \(library.status)")
     }
 
+    static func mixed(_ folder: URL) throws {
+        // Twelve large files alike where the scanner samples them, but of three kinds. Many at once take the hashing path.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for i in 0..<12 {
+            var data = Data(count: 1 << 20)
+            data[200_000] = UInt8(i % 3)
+            try data.write(to: folder.appendingPathComponent("\(i).bin"))
+        }
+        let groups = ScannerEngine().run(roots: [folder.path], mode: .exact).groups
+        let kinds = groups.map { Set($0.map { Int($0.name.dropLast(4))! % 3 }) }
+        precondition(groups.count == 3 && groups.allSatisfy { $0.count == 4 } && kinds.allSatisfy { $0.count == 1 }, "mixed up different files")
+    }
+
+    @MainActor static func ties(_ folder: URL) throws {
+        // Finder gives a copy its original's date. Keeping the newest must not mean keeping "Fern copy" over "Fern".
+        for name in ["Fern.txt", "Fern copy.txt"] { try put(folder.appendingPathComponent(name), "moss") }
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        for name in ["Fern.txt", "Fern copy.txt"] {
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: folder.appendingPathComponent(name).path)
+        }
+        let library = Library()
+        library.add([folder]); library.scan(); settle(library)
+        for newest in [true, false] {
+            library.select(library.page.visible, newest: newest)
+            let names = library.groups[0].items.filter { library.selected.contains($0.id) }.map(\.name)
+            precondition(names == ["Fern copy.txt"], "marked \(names) with newest \(newest)")
+        }
+    }
+
+    @MainActor static func marks(_ folder: URL) throws {
+        // Marks outlive a filter, but only sets on screen are moved.
+        let source = folder.appendingPathComponent("Source"), review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["A", "B"] { for file in ["Fern.txt", "Moss.csv"] { try put(source.appendingPathComponent("\(name)/\(file)"), file) } }
+        let library = Library()
+        library.add([source]); library.scan(); settle(library)
+        library.select(library.page.visible, newest: false)
+        library.setFilter(\.ext, "csv")
+        precondition(library.selected.count == 2, "a filter dropped the marks it hid")
+        library.cleanup(to: review); settle(library)
+        precondition(library.moves.map(\.file.name) == ["Moss.csv"], "moved a file that was not on screen")
+        library.setFilter(\.ext, "")
+        precondition(library.selected.count == 1 && library.page.visible.count == 1, "lost the other set's mark")
+        library.cleanup(to: review); settle(library)
+        precondition(library.moves.count == 2 && library.selected.isEmpty && library.errors.isEmpty)
+    }
+
     static func files(_ folder: URL) -> [Item] {
         try! FileManager.default.contentsOfDirectory(atPath: folder.path).map { name in
             var s = stat()
@@ -371,11 +421,17 @@ import AppKit
 
     @MainActor static func arrows() {
         // Left and right change the file, except while typing, in a sheet or with a modifier held.
-        func offset(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], _ responder: NSResponder? = nil, sheet: Bool = false) -> Int? {
-            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags.union([.function, .numericPad]),
+        func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags.union([.function, .numericPad]),
                 timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
-            return ArrowKeys.offset(event, responder: responder, sheet: sheet)
         }
+        func offset(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], _ responder: NSResponder? = nil, sheet: Bool = false) -> Int? {
+            ArrowKeys.offset(key(code, flags), responder: responder, sheet: sheet)
+        }
+        // In the Quick Look window up and down change the set. Everything else there stays Quick Look's own.
+        precondition(ArrowKeys.sets(key(125), responder: nil) == 1 && ArrowKeys.sets(key(126), responder: nil) == -1)
+        precondition([49, 123, 124].allSatisfy { ArrowKeys.sets(key($0), responder: nil) == nil }, "took a key from Quick Look")
+        precondition(ArrowKeys.sets(key(125), responder: NSTextView()) == nil && ArrowKeys.sets(key(125, .shift), responder: nil) == nil)
         precondition(offset(49) == 0 && offset(49, [], NSTextView()) == nil)
         precondition(offset(123) == -1 && offset(124) == 1 && offset(124, [], NSView()) == 1 && offset(124, .capsLock) == 1)
         precondition(offset(125) == nil && offset(126) == nil, "took the list's own arrows")

@@ -23,7 +23,15 @@ struct FinderView: View {
     private enum FilterField { case path, ext }
     @FocusState private var editing: FilterField?
     @EnvironmentObject private var model: Library
-    @State private var preview: URL?
+    @State private var looking = false
+    // Quick Look moves between copies itself, so it reads and sets the same position as the strip.
+    private var preview: Binding<URL?> {
+        Binding(get: { looking ? model.page.current?.file.url : nil }, set: { url in
+            guard let url else { looking = false; return }
+            guard let row = model.page.current?.row, let file = row.items.first(where: { $0.path == url.path }) else { return }
+            model.page.positions[row.id] = file.id
+        })
+    }
     private func field(_ key: WritableKeyPath<ScanPage, String>) -> Binding<String> {
         Binding(get: { model.page[keyPath: key] }, set: { model.setFilter(key, $0) })
     }
@@ -42,10 +50,7 @@ struct FinderView: View {
             Divider()
             VStack(spacing: 0) {
                 HStack {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(model.page.readOnly ? model.page.kind.rawValue : model.mode.title).font(.title.bold())
-                        Text(model.page.kind == .folder ? "Matching names and file contents. Review folders in Finder." : model.page.kind == .app ? Mode.apps.hint : model.mode.hint).foregroundStyle(.secondary)
-                    }
+                    Text(model.page.kind == .folder ? "Matching names and file contents. Review folders in Finder." : model.page.kind == .app ? Mode.apps.hint : model.mode.hint).foregroundStyle(.secondary)
                     Spacer()
                     if model.scanner != nil {
                         Button("Stop") { model.scanner?.cancel() }.controlSize(.large)
@@ -54,7 +59,7 @@ struct FinderView: View {
                             .buttonStyle(.borderedProminent).controlSize(.large)
                             .disabled(model.roots.isEmpty || model.busy)
                     }
-                }.padding(20)
+                }.padding(.horizontal, 20).padding(.vertical, 12)
                 Divider()
                 if model.scanner != nil && model.groups.isEmpty {
                     VStack(spacing: 15) {
@@ -78,12 +83,12 @@ struct FinderView: View {
             model.add(urls)
             return true
         } isTargeted: { targeted = $0 }
-        .quickLookPreview($preview)
+        .quickLookPreview(preview, in: model.page.current?.row.items.map(\.url) ?? [])
         .onReceive(timer) { _ in
-            if model.monitoring && model.selected.isEmpty && !options && !confirm && !problems && preview == nil { model.scan(automatic: true) }
+            if model.monitoring && model.selected.isEmpty && !options && !confirm && !problems && !looking { model.scan(automatic: true) }
         }
-        .onChange(of: model.mode) { _ in preview = nil; editing = nil }
-        .onChange(of: model.page.visible.isEmpty) { if $0 { preview = nil } }
+        .onChange(of: model.mode) { _ in looking = false; editing = nil }
+        .onChange(of: model.page.visible.isEmpty) { if $0 { looking = false } }
         .sheet(isPresented: $options) { SettingsView() }
         .sheet(item: Binding(get: { model.deletionReview }, set: { value in
             if value == nil, let active = model.deletionReview { model.resolve(active, delete: false) }
@@ -109,11 +114,11 @@ struct FinderView: View {
             Button("Continue") { warning = false }
             Button("Don’t show again") { warnOlder = false }
         } message: { Text("This preview was built on macOS 27. Some features may be unavailable.") }
-        .alert(model.selected.count == 1 ? "Move 1 file?" : "Move \(model.selected.count) files?", isPresented: $confirm) {
+        .alert("Move \(model.page.marked.count == 1 ? "1 file" : "\(model.page.marked.count) files") to \(destination == nil ? "the Trash" : "this folder")?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
-            Button("Move", role: .destructive) { model.cleanup(to: destination) }
+            Button(destination == nil ? "Move to Trash" : "Move", role: .destructive) { model.cleanup(to: destination) }
         } message: {
-            Text((model.mode == .exact ? "Each selected file will be compared with a kept copy again." : "These files may have different contents. Only move files you have reviewed.") + "\n\nDestination\n" + (destination?.path ?? "Trash"))
+            Text((destination.map { $0.path + "\n\n" } ?? "") + (model.mode == .exact ? "Each marked file will be compared with a kept copy again." : "These files may have different contents. Only move files you have reviewed.") + (model.selected.count > model.page.marked.count ? "\n\nMarked files hidden by filters stay where they are." : ""))
         }
     }
 
@@ -150,7 +155,7 @@ struct FinderView: View {
                             }
                         }
                         if model.mode == .exact {
-                            Text("Extra file sizes. Folders overlap files. Apps show sets by bundle ID.")
+                            Text("Space taken by extra copies. Folders repeat files counted above. Applications shows how many sets.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
                         }
                         Divider().padding(.vertical, 8)
@@ -160,7 +165,7 @@ struct FinderView: View {
                         Spacer()
                         Button { model.choose(model.add) } label: { Image(systemName: "plus") }.help("Add folders")
                     }.padding(.bottom, 5)
-                    if !model.roots.isEmpty {
+                    if model.roots.count > 1 && model.hasScan(model.mode) {
                         Text("Click a location to filter sets. Click again to show all locations.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
@@ -196,18 +201,20 @@ struct FinderView: View {
     private var empty: some View {
         VStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 126, height: 126)
-            Text(model.roots.isEmpty ? "Drop folders here" : !model.errors.isEmpty ? "Items needing attention" : model.status.isEmpty ? "Ready to scan" : model.status.contains("groups") ? "No matches found" : model.status)
+            Text(model.roots.isEmpty ? "Drop folders here" : !model.errors.isEmpty ? "Items needing attention" : model.status.isEmpty ? "Ready to scan" : model.status.contains("scanned") ? "No matches found" : model.status)
                 .font(.title2.bold()).multilineTextAlignment(.center)
             Text(model.roots.isEmpty ? "Choose folders on this Mac, an external drive or a mounted NAS." : model.errors.isEmpty ? "Use Scan to check the selected folders." : "Open the issues below to review details.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Button { model.choose(model.add) } label: { Label("Add Folders…", systemImage: "folder.badge.plus") }
-                .controlSize(.large).buttonStyle(.borderedProminent).padding(.top, 4)
+            if model.roots.isEmpty {
+                Button { model.choose(model.add) } label: { Label("Add Folders…", systemImage: "folder.badge.plus") }
+                    .controlSize(.large).buttonStyle(.borderedProminent).padding(.top, 4)
+            }
         }.padding().frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var results: some View {
         let rows = model.page.visible
-        let chosen = model.selected.isEmpty ? [] : rows.flatMap(\.items).filter { model.selected.contains($0.id) }
+        let marked = model.page.marked, hidden = model.selected.count - marked.count
         return VStack(spacing: 0) {
             HStack {
                 TextField("Filter by name or path", text: field(\.search)).textFieldStyle(.roundedBorder)
@@ -215,10 +222,10 @@ struct FinderView: View {
                 TextField("Extension", text: field(\.ext)).frame(width: 82).textFieldStyle(.roundedBorder)
                     .focused($editing, equals: .ext)
                 if model.mode == .exact && model.canMove {
-                    Menu("Smart Select") {
-                        Button("Keep oldest") { model.select(rows, newest: false) }
-                        Button("Keep newest") { model.select(rows, newest: true) }
-                    }.fixedSize()
+                    Menu("Mark All Sets") {
+                        Button("Keep the oldest copy, remove the rest") { model.select(rows, newest: false) }
+                        Button("Keep the newest copy, remove the rest") { model.select(rows, newest: true) }
+                    }.fixedSize().help("Marks every set in this list at once. Nothing moves until you choose Move to Trash.")
                 }
                 if !model.page.search.isEmpty || !model.page.ext.isEmpty || model.page.location != nil {
                     Button("Reset filters") {
@@ -227,23 +234,24 @@ struct FinderView: View {
                         model.setFilter(\.location, nil)
                     }
                 }
-                Button("Clear") { model.selected = [] }.disabled(chosen.isEmpty)
             }.padding(12)
             if rows.isEmpty {
-                Text("No sets match these filters").frame(maxWidth: .infinity, maxHeight: .infinity)
+                Text(model.page.search.isEmpty && model.page.ext.isEmpty && model.page.location == nil ? "No duplicates left here" : "No sets match these filters").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                FileReview(rows: rows, preview: $preview, editingFilter: editing != nil)
+                FileReview(rows: rows, looking: $looking, editingFilter: editing != nil)
             }
             if model.canMove {
                 Divider()
                 HStack {
-                    Text("\(chosen.count) selected  ·  \(bytes(chosen.reduce(0) { $0 &+ $1.size }))").monospacedDigit()
+                    Text(marked.isEmpty ? "Nothing marked to remove" : "\(marked.count) to remove  ·  \(bytes(marked.reduce(0) { $0 &+ $1.size }))").monospacedDigit()
+                    if hidden > 0 { Text("\(hidden) hidden by filters").foregroundStyle(.secondary) }
+                    if !model.selected.isEmpty { Button("Unmark All") { model.selected = [] } }
                     Spacer()
                     Button("Move to Folder…") {
                         model.choose({ urls in if let url = urls.first { destination = url; confirm = true } }, multiple: false)
-                    }.disabled(chosen.isEmpty)
+                    }.disabled(marked.isEmpty)
                     if model.mode == .exact {
-                        Button("Move to Trash…") { destination = nil; confirm = true }.disabled(chosen.isEmpty)
+                        Button("Move to Trash…") { destination = nil; confirm = true }.disabled(marked.isEmpty)
                     }
                 }.padding(12)
             }
