@@ -21,6 +21,8 @@ enum PreviewContent {
             if ["zip","jar","cbz","zipx"].contains(ext) {
                 return try archive(size: item.size, block: block)
             }
+            // Often plain bytes, but Quick Look draws the document and not its markup.
+            if ext == "rtf" || ext == "pdf" { return .icon }
             let count = Int(min(item.size, 32 * 1024))
             let data = try block(0, count)
             let text: String

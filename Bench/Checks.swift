@@ -52,6 +52,7 @@ import AppKit
         try orphaned(folder.appendingPathComponent("Orphaned"))
         try visited(folder.appendingPathComponent("Visited"))
         try late(folder.appendingPathComponent("Late"))
+        try markup(folder.appendingPathComponent("Markup"))
         arrows()
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -300,6 +301,24 @@ import AppKit
         precondition(library.status.contains("Scan again"), "said the results were current: \(library.status)")
         library.mode = .name
         precondition(library.status.contains("Scan again"), "said the saved results were current: \(library.status)")
+    }
+
+    static func files(_ folder: URL) -> [Item] {
+        try! FileManager.default.contentsOfDirectory(atPath: folder.path).map { name in
+            var s = stat()
+            let path = folder.appendingPathComponent(name).path
+            precondition(lstat(path, &s) == 0)
+            return Item(path: path, id: Identity(device: s.st_dev, inode: s.st_ino), size: s.st_size, modified: s.st_mtimespec)
+        }
+    }
+
+    static func markup(_ folder: URL) throws {
+        // Both can be plain bytes, but their markup is not a preview. Quick Look draws them.
+        try put(folder.appendingPathComponent("Fern.rtf"), #"{\rtf1\ansi Moss}"#)
+        try put(folder.appendingPathComponent("Fern.pdf"), "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n")
+        for file in files(folder) {
+            guard case .icon = PreviewContent.read(file) else { fatalError("showed the markup of \(file.name)") }
+        }
     }
 
     static func twice(_ folder: URL) throws {
