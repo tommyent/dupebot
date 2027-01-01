@@ -209,7 +209,7 @@ final class ScannerEngine {
         let candidates = buckets.flatMap { $0 }
         progress.totalUnitCount = Int64(candidates.count)
         var samples = [Data: [Item]]()
-        let direct = candidates.count <= 24000 ? Int64(8192) : 256
+        let direct = Int64(8192)
         let workers = min(8, max(1, candidates.count))
         DispatchQueue.concurrentPerform(iterations: workers) { worker in
             var local = [Data: [Item]]()
@@ -226,7 +226,8 @@ final class ScannerEngine {
                                 guard pread(fd, bytes.baseAddress!.advanced(by: count*i), count, pos) == count else { throw CocoaError(.fileReadUnknown) }
                             }
                         }
-                        return data
+                        // Keep a digest, not the contents: small keys are quick to group and hold no file data in memory.
+                        return Data(SHA256.hash(data: data))
                     }
                     local[data, default: []].append(file)
                 } catch { self.fail(file.path + " — " + error.localizedDescription) }
@@ -245,31 +246,44 @@ final class ScannerEngine {
                 self.lock.withLock { self.report.groups.append(items) }
                 return
             }
-            var sets = [Data: [[Item]]]()
+            // Comparing each file with the first is quickest for a few. Many are hashed once each, side by side.
+            if items.count > 8 {
+                var sets = [Data: [Item]]()
+                let lock = NSLock()
+                DispatchQueue.concurrentPerform(iterations: items.count) { i in
+                    if self.progress.isCancelled { return }
+                    do {
+                        let key = try self.digest(items[i])
+                        lock.withLock { sets[key, default: []].append(items[i]) }
+                    } catch { self.fail(items[i].path + " — " + error.localizedDescription) }
+                }
+                self.lock.withLock { self.report.groups.append(contentsOf: sets.values.filter { $0.count > 1 }) }
+                return
+            }
+            var sets = [[Item]]()
             for file in items {
                 if self.progress.isCancelled { return }
                 do {
-                    // Bound comparisons when many files have identical samples.
-                    var key = Data()
-                    if items.count > 8 {
-                        key = try file.read { fd in
-                            var hash = SHA256()
-                            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-                            while try autoreleasepool(invoking: {
-                                if self.progress.isCancelled { throw CancellationError() }
-                                guard let data = try handle.read(upToCount: 524288), !data.isEmpty else { return false }
-                                hash.update(data: data)
-                                return true
-                            }) {}
-                            return Data(hash.finalize())
-                        }
-                    }
-                    if let i = try sets[key]?.firstIndex(where: { try Self.identical($0[0], file, progress: self.progress) }) {
-                        sets[key]![i].append(file)
-                    } else { sets[key, default: []].append([file]) }
+                    if let i = try sets.firstIndex(where: { try Self.identical($0[0], file, progress: self.progress) }) {
+                        sets[i].append(file)
+                    } else { sets.append([file]) }
                 } catch { self.fail(file.path + " — " + error.localizedDescription) }
             }
-            self.lock.withLock { self.report.groups.append(contentsOf: sets.values.flatMap { $0.filter { $0.count > 1 } }) }
+            self.lock.withLock { self.report.groups.append(contentsOf: sets.filter { $0.count > 1 }) }
+        }
+    }
+
+    private func digest(_ file: Item) throws -> Data {
+        try file.read { fd in
+            var hash = SHA256()
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            while try autoreleasepool(invoking: {
+                if self.progress.isCancelled { throw CancellationError() }
+                guard let data = try handle.read(upToCount: 524288), !data.isEmpty else { return false }
+                hash.update(data: data)
+                return true
+            }) {}
+            return Data(hash.finalize())
         }
     }
 }
@@ -283,10 +297,16 @@ private struct FolderIndex {
     }
     var directories: [(folder: Item, count: Int)] = []
 
+    // NSString's version returns a bridged string, which is slow to hash thousands of times.
+    private static func parent(_ path: String) -> String {
+        guard let slash = path.utf8.lastIndex(of: 47) else { return "" }
+        return slash == path.startIndex ? "/" : String(path[..<slash])
+    }
+
     func matches(_ files: [[Item]], progress: Progress) -> [[Item]] {
         var children = [String: [Part]](), sizes = [String: Int64]()
         func record(_ item: Item, token: Int) {
-            let parent = (item.path as NSString).deletingLastPathComponent
+            let parent = Self.parent(item.path)
             children[parent, default: []].append(Part(name: item.name, token: token))
             sizes[parent, default: 0] &+= item.size
         }
@@ -310,7 +330,7 @@ private struct FolderIndex {
         let duplicates = buckets.values.filter { $0.count > 1 }
         let parents = Set(duplicates.flatMap { $0.map(\.path) })
         return duplicates.map { group in
-            group.filter { !parents.contains(($0.path as NSString).deletingLastPathComponent) }
+            group.filter { !parents.contains(Self.parent($0.path)) }
         }.filter { $0.count > 1 }
     }
 }
