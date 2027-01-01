@@ -226,10 +226,12 @@ final class ScannerEngine {
                         key = try file.read { fd in
                             var hash = SHA256()
                             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-                            while let data = try handle.read(upToCount: 524288), !data.isEmpty {
+                            while try autoreleasepool(invoking: {
                                 if self.progress.isCancelled { throw CancellationError() }
+                                guard let data = try handle.read(upToCount: 524288), !data.isEmpty else { return false }
                                 hash.update(data: data)
-                            }
+                                return true
+                            }) {}
                             return Data(hash.finalize())
                         }
                     }

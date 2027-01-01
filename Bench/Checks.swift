@@ -42,6 +42,7 @@ import Foundation
         try packages(folder.appendingPathComponent("Packages"))
         try external(folder.appendingPathComponent("External"))
         try batch(folder.appendingPathComponent("Batch"))
+        try memory(folder.appendingPathComponent("Memory"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -131,5 +132,16 @@ import Foundation
         precondition(library.moves.count == 3 && library.errors.count == 1, "one refused file stopped the rest")
         library.restore(); wait()
         precondition(library.moves.isEmpty && library.errors.isEmpty)
+    }
+
+    static func memory(_ folder: URL) throws {
+        // More than eight alike are hashed first, which must not keep their contents in memory.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for i in 0..<10 { try Data(count: 32 << 20).write(to: folder.appendingPathComponent("\(i).bin")) }
+        var start = rusage(), end = rusage()
+        getrusage(RUSAGE_SELF, &start)
+        precondition(ScannerEngine().run(roots: [folder.path], mode: .exact).groups.first?.count == 10)
+        getrusage(RUSAGE_SELF, &end)
+        precondition(end.ru_maxrss - start.ru_maxrss < 100 << 20, "kept \((end.ru_maxrss - start.ru_maxrss) >> 20) MB")
     }
 }
