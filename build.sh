@@ -9,6 +9,9 @@ fi
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 xcrun swiftc -swift-version 5 -target arm64-apple-macosx13.0 -whole-module-optimization -O Sources/*.swift -o "$app/Contents/MacOS/Dupebot"
 cp Info.plist "$app/Contents/Info.plist"
+if [[ -f .build/DeletionVolumes.plist ]]; then
+  /usr/libexec/PlistBuddy -c "Merge .build/DeletionVolumes.plist" "$app/Contents/Info.plist"
+fi
 xcrun actool Dupebot.icon --compile "$app/Contents/Resources" --app-icon Dupebot --minimum-deployment-target 13.0 --platform macosx --target-device mac --output-partial-info-plist .build/Icon.plist
 codesign --force -s - "$app"
 codesign --verify --strict "$app"

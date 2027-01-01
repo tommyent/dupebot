@@ -53,7 +53,7 @@ struct FinderView: View {
                     }
                 }.padding(20)
                 Divider()
-                if model.busy {
+                if model.scanner != nil || model.moving {
                     VStack(spacing: 15) {
                         ProgressView()
                         Text(model.moving ? "Updating files…" : model.scanner?.isCancelled == true ? "Waiting for current read to stop…" : "Scanning folders…")
@@ -80,6 +80,11 @@ struct FinderView: View {
         }
         .onChange(of: model.mode) { _ in model.clear(); search = ""; filter = "" }
         .sheet(isPresented: $options) { SettingsView() }
+        .sheet(item: Binding(get: { model.deletionReview }, set: { value in
+            if value == nil, let active = model.deletionReview { model.resolve(active, delete: false) }
+        })) { review in
+            DeletionSheet(review: review)
+        }
         .sheet(isPresented: $problems) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Items needing attention").font(.title2.bold())
@@ -91,7 +96,7 @@ struct FinderView: View {
             Button("Continue") { warning = false }
             Button("Don’t show again") { warnOlder = false }
         } message: { Text("This preview was built on macOS 27. Some features may be unavailable.") }
-        .alert("Move \(model.selected.count) files?", isPresented: $confirm) {
+        .alert(model.selected.count == 1 ? "Move 1 file?" : "Move \(model.selected.count) files?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
             Button("Move", role: .destructive) { model.cleanup(to: destination) }
         } message: {
@@ -169,16 +174,11 @@ struct FinderView: View {
                 }
                 Button("Clear") { model.selected = [] }.disabled(chosen.isEmpty)
             }.padding(12)
-            List(rows) { row in
-                Section {
-                    ForEach(row.items) { file in
-                        fileRow(file, row)
-                    }
-                } header: {
-                    Text("\(row.items.count) files   ·   \(model.mode == .exact ? bytes(row.bytes - row.items[0].size) + " in extra copies" : "Review individually")")
-                        .font(.headline)
-                }
-            }.listStyle(.inset)
+            if rows.isEmpty {
+                Text("No sets match these filters").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                FileReview(rows: rows, preview: $preview)
+            }
             if model.mode != .apps {
                 Divider()
                 HStack {
@@ -195,35 +195,11 @@ struct FinderView: View {
         }.onChange(of: search) { _ in model.selected = [] }.onChange(of: filter) { _ in model.selected = [] }
     }
 
-    private func fileRow(_ file: Item, _ row: Cluster) -> some View {
-        let checked = model.selected.contains(file.id)
-        let last = !checked && row.items.allSatisfy { $0.id == file.id || model.selected.contains($0.id) }
-        let protected = model.isProtected(file)
-        return HStack(spacing: 10) {
-            if model.mode != .apps {
-                Toggle("Select file", isOn: Binding(get: { checked }, set: { on in
-                    if on { model.selected.insert(file.id) } else { model.selected.remove(file.id) }
-                })).labelsHidden().disabled(last || protected)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(file.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                Text((file.path as NSString).deletingLastPathComponent).foregroundStyle(.secondary).font(.caption)
-                    .lineLimit(1).truncationMode(.middle)
-            }.help(file.path)
-            Spacer()
-            if protected || last { Text(protected ? "Protected" : "Keep").foregroundStyle(.green).font(.caption.bold()) }
-            VStack(alignment: .trailing, spacing: 3) {
-                if model.mode != .apps { Text(bytes(file.size)).monospacedDigit() }
-                Text(Date(timeIntervalSince1970: Double(file.modified.tv_sec)), style: .date).font(.caption).foregroundStyle(.secondary)
-            }
-            Button { preview = file.url } label: { Image(systemName: "eye") }.help("Quick Look")
-            Button { NSWorkspace.shared.activateFileViewerSelecting([file.url]) } label: { Image(systemName: "magnifyingglass") }.help("Show in Finder")
-        }.padding(.vertical, 4).buttonStyle(.borderless)
-    }
 
     private var footer: some View {
         HStack {
-            Text(model.status.isEmpty ? "\(model.roots.count) folders" : model.status).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            Text(model.status.isEmpty ? (model.roots.count == 1 ? "1 folder" : "\(model.roots.count) folders") : model.status)
+                .font(.callout).foregroundStyle(.secondary).lineLimit(1).help(model.status)
             Spacer()
             if !model.errors.isEmpty {
                 Button("\(model.errors.count) issues") { problems = true }.foregroundStyle(.orange)

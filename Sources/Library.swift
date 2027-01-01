@@ -53,6 +53,12 @@ struct Cluster: Identifiable {
     }
 }
 
+struct DeletionReview: Identifiable {
+    let id = UUID()
+    let files: [TrashRefusal]
+    let trashed: Int
+}
+
 @MainActor final class Library: ObservableObject {
     @Published var roots = [String]()
     @Published var mode = Mode.exact
@@ -63,6 +69,7 @@ struct Cluster: Identifiable {
     @Published var status = ""
     @Published var errors = [String]()
     @Published var moves = [Relocation]()
+    @Published private(set) var deletionReview: DeletionReview?
     @Published var monitoring = false
     @Published var ignored = UserDefaults.standard.stringArray(forKey: "ignored") ?? [] {
         didSet { UserDefaults.standard.set(ignored, forKey: "ignored") }
@@ -76,7 +83,7 @@ struct Cluster: Identifiable {
     @Published var extensions = UserDefaults.standard.string(forKey: "extensions") ?? "" {
         didSet { UserDefaults.standard.set(extensions, forKey: "extensions") }
     }
-    var busy: Bool { scanner != nil || moving }
+    var busy: Bool { scanner != nil || moving || deletionReview != nil }
     func clear() {
         groups = []; selected = []; status = ""; errors = []; monitoring = false
     }
@@ -114,7 +121,7 @@ struct Cluster: Identifiable {
                 if progress.isCancelled { self.status = "Scan stopped"; return }
                 self.groups = rows
                 self.errors = result.errors
-                self.status = "\(result.count.formatted()) scanned   ·   \(rows.count.formatted()) groups   ·   \(elapsed)"
+                self.status = "\(result.count.formatted()) scanned   ·   \(rows.count.formatted()) \(rows.count == 1 ? "group" : "groups")   ·   \(elapsed)"
                 if automatic && rows.contains(where: { $0.items.contains { !previous.contains($0.id) } }) {
                     NSApp.requestUserAttention(.informationalRequest)
                 }
@@ -136,6 +143,15 @@ struct Cluster: Identifiable {
         selected = ids
     }
 
+    func keep(_ file: Item, in group: Cluster) {
+        guard !busy, mode == .exact, group.items.contains(where: { $0.id == file.id }) else { return }
+        var next = selected.subtracting(group.items.map(\.id))
+        for other in group.items where other.id != file.id && !isProtected(other) {
+            next.insert(other.id)
+        }
+        selected = next
+    }
+
     func cleanup(to destination: URL?) {
         guard !busy, mode != .apps, mode == .exact || destination != nil else { return }
         var pairs = [(Item,Item)]()
@@ -152,13 +168,39 @@ struct Cluster: Identifiable {
         DispatchQueue.global(qos: .userInitiated).async {
             var completed = [Relocation]()
             var failures = [String]()
+            var refused = [TrashRefusal]()
             for (file, keeper) in jobs {
                 do { completed.append(try Cleanup.move(file, keeping: keeper, exact: exact, folder: destination)) }
+                catch let refusal as TrashRefusal { refused.append(refusal) }
                 catch {
-                    failures.append(file.path + " — " + error.localizedDescription + (destination == nil ? " Try Move to Folder on network drives." : " Choose a folder on the same volume."))
+                    failures.append(file.path + " — " + error.localizedDescription)
                 }
             }
-            self.finish(completed, failures: failures, undo: false)
+            self.finish(completed, failures: failures, undo: false, refused: refused)
+        }
+    }
+
+    func resolve(_ review: DeletionReview, delete: Bool) {
+        guard deletionReview?.id == review.id else { return }
+        deletionReview = nil
+        guard delete, mode == .exact else {
+            status = "\(review.trashed) trashed   ·   \(review.files.count) left in place"
+            return
+        }
+        moving = true
+        let protectedPaths = protected
+        DispatchQueue.global(qos: .userInitiated).async {
+            var skipped = [String]()
+            for refusal in review.files {
+                do { try Cleanup.deleteConfirmed(refusal, protected: protectedPaths) }
+                catch { skipped.append(refusal.file.path + " — " + error.localizedDescription) }
+            }
+            let failures = skipped
+            DispatchQueue.main.async {
+                self.errors += failures
+                self.status = "\(review.trashed) trashed   ·   \(review.files.count - failures.count) permanently deleted   ·   \(failures.count) skipped"
+                self.moving = false
+            }
         }
     }
     func restore() {
@@ -175,7 +217,7 @@ struct Cluster: Identifiable {
             self.finish(failed, failures: errors, undo: true)
         }
     }
-    nonisolated private func finish(_ records: [Relocation], failures: [String], undo: Bool) {
+    nonisolated private func finish(_ records: [Relocation], failures: [String], undo: Bool, refused: [TrashRefusal] = []) {
         DispatchQueue.main.async {
             self.moving = false
             self.clear()
@@ -183,6 +225,9 @@ struct Cluster: Identifiable {
             self.moves = undo ? records : self.moves + records
             self.errors = failures
             self.status = "\(count) \(undo ? "restored" : "moved")   ·   Scan again to refresh"
+            if !refused.isEmpty {
+                self.deletionReview = DeletionReview(files: refused, trashed: count)
+            }
         }
     }
 }

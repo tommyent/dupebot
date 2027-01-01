@@ -45,6 +45,7 @@ import Foundation
         try packages(folder.appendingPathComponent("Packages"))
         try external(folder.appendingPathComponent("External"))
         try batch(folder.appendingPathComponent("Batch"))
+        try fallback(folder.appendingPathComponent("Fallback"))
         try memory(folder.appendingPathComponent("Memory"))
         try aliases(folder.appendingPathComponent("Aliases"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -128,6 +129,50 @@ import Foundation
         precondition(library.moves.count == 3 && library.errors.count == 1, "one refused file stopped the rest")
         library.restore(); wait()
         precondition(library.moves.isEmpty && library.errors.isEmpty)
+    }
+
+    static func fallback(_ folder: URL) throws {
+        for name in ["Quartz", "Flint"] { try put(folder.appendingPathComponent(name), "stone") }
+        let pair = ScannerEngine().run(roots: [folder.path], mode: .exact).groups[0]
+        let file = pair[0], keeper = pair[1], allowed: Set = [Cleanup.volume(file)!]
+        func refused(_ volumes: Set<String>, _ error: CocoaError.Code, exact: Bool = true) -> TrashRefusal? {
+            do {
+                _ = try Cleanup.move(file, keeping: keeper, exact: exact, folder: nil, volumes: volumes) {
+                    _, _ in throw CocoaError(error)
+                }
+                fatalError("Unexpected move")
+            } catch let refusal as TrashRefusal { return refusal }
+            catch { return nil }
+        }
+        precondition(refused([], .fileWriteNoPermission) == nil)
+        precondition(refused(allowed, .fileWriteNoPermission, exact: false) == nil)
+        precondition(refused(allowed, .userCancelled) == nil, "Offered deletion after cancellation")
+        let fork = "com.apple.ResourceFork"
+        var original = [file.modified, file.modified]
+        precondition(setxattr(file.path, fork, "stone", 5, 0, XATTR_CREATE) == 0)
+        precondition(utimensat(AT_FDCWD, file.path, &original, 0) == 0 && Cleanup.current(file))
+        precondition(refused(allowed, .fileWriteNoPermission) == nil)
+        precondition(removexattr(file.path, fork, 0) == 0)
+        precondition(utimensat(AT_FDCWD, file.path, &original, 0) == 0 && Cleanup.current(file))
+        let review = refused(allowed, .fileWriteNoPermission)!
+        precondition(pair.allSatisfy(Cleanup.current))
+        func blocked(_ volumes: Set<String>, _ protected: [String] = []) {
+            do {
+                try Cleanup.deleteConfirmed(review, protected: protected, volumes: volumes)
+                fatalError("Deleted a protected or changed item")
+            } catch { precondition(Cleanup.current(file)) }
+        }
+        blocked([])
+        blocked(allowed, [folder.path])
+        let writer = try FileHandle(forWritingTo: keeper.url)
+        try writer.write(contentsOf: Data("water".utf8))
+        try writer.close()
+        var times = [keeper.modified, keeper.modified]
+        precondition(utimensat(AT_FDCWD, keeper.path, &times, 0) == 0 && Cleanup.current(keeper))
+        blocked(allowed)
+        try FileManager.default.moveItem(at: keeper.url, to: folder.appendingPathComponent("Moved"))
+        blocked(allowed)
+        print("Trash cancellation, volume, mode, protection, missing and same-stat changed keeper passed")
     }
 
     static func memory(_ folder: URL) throws {
