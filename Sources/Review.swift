@@ -46,6 +46,7 @@ struct FileReview: View {
     @EnvironmentObject private var model: Library
     let rows: [Cluster]
     @Binding var preview: URL?
+    let editingFilter: Bool
     @State private var selection: Identity?
     @State private var positions: [Identity: Int] = [:]
     @FocusState private var focused: Bool
@@ -129,10 +130,11 @@ struct FileReview: View {
             }.frame(minWidth: 355, maxWidth: .infinity).padding(.horizontal, 12).padding(.vertical, 8)
         }
         .background(ArrowKeys(step: step))
-        .onAppear { selection = row.id; focused = true }
-        .onChange(of: rows.first?.id) { _ in
-            if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+        .onAppear {
+            selection = row.id
+            if !editingFilter { focused = true }
         }
+        .onChange(of: row.id) { selection = $0 }
         .onChange(of: file.id) { _ in if preview != nil { preview = file.url } }
     }
 

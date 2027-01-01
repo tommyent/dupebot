@@ -1,6 +1,6 @@
 import AppKit
 
-// swiftc -swift-version 5 -parse-as-library Sources/{Scanner,Media,Cleanup,Library,Review}.swift Bench/Checks.swift -o .build/checks && .build/checks
+// DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swiftc -swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library Sources/{Scanner,Media,Cleanup,Library,Review}.swift Bench/Checks.swift -o .build/checks && .build/checks
 @main struct Checks {
     @MainActor static func main() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("Sample")
@@ -136,6 +136,7 @@ import AppKit
         precondition(library.groups.count == 4 && library.selected.count == 4)
         library.cleanup(to: review); wait()
         precondition(library.moves.count == 3 && library.errors.count == 1, "one refused file stopped the rest")
+        precondition(library.errors.first?.file == source.appendingPathComponent("Large 2"))
         library.restore(); wait()
         precondition(library.moves.isEmpty && library.errors.isEmpty)
     }

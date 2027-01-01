@@ -20,6 +20,8 @@ import QuickLook
 }
 
 struct FinderView: View {
+    private enum FilterField { case path, ext }
+    @FocusState private var editing: FilterField?
     @EnvironmentObject private var model: Library
     @State private var preview: URL?
     @State private var search = ""
@@ -88,7 +90,15 @@ struct FinderView: View {
         .sheet(isPresented: $problems) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Items needing attention").font(.title2.bold())
-                List(model.errors.indices, id: \.self) { i in Text(model.errors[i]).textSelection(.enabled) }
+                List(model.errors) { issue in
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let file = issue.file {
+                            Text(verbatim: file.path).textSelection(.enabled)
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+                        }
+                        Text(verbatim: issue.message).textSelection(.enabled)
+                    }.padding(.vertical, 4)
+                }
                 Button("Done") { problems = false }.keyboardShortcut(.defaultAction)
             }.padding(20).frame(width: 560, height: 350)
         }
@@ -147,9 +157,9 @@ struct FinderView: View {
     private var empty: some View {
         VStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 126, height: 126)
-            Text(model.roots.isEmpty ? "Drop folders here" : !model.errors.isEmpty ? "Some items couldn’t be read" : model.status.isEmpty ? "Ready to scan" : model.status.contains("groups") ? "No matches found" : model.status)
+            Text(model.roots.isEmpty ? "Drop folders here" : !model.errors.isEmpty ? "Items needing attention" : model.status.isEmpty ? "Ready to scan" : model.status.contains("groups") ? "No matches found" : model.status)
                 .font(.title2.bold()).multilineTextAlignment(.center)
-            Text(model.roots.isEmpty ? "Choose folders on this Mac, an external drive or a mounted NAS." : model.errors.isEmpty ? "Use Scan to check the selected folders." : "Review the issues below before relying on this scan.")
+            Text(model.roots.isEmpty ? "Choose folders on this Mac, an external drive or a mounted NAS." : model.errors.isEmpty ? "Use Scan to check the selected folders." : "Open the issues below to review details.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center)
             Button { model.choose(model.add) } label: { Label("Add Folders…", systemImage: "folder.badge.plus") }
                 .controlSize(.large).buttonStyle(.borderedProminent).padding(.top, 4)
@@ -165,7 +175,9 @@ struct FinderView: View {
         return VStack(spacing: 0) {
             HStack {
                 TextField("Filter by name or path", text: $search).textFieldStyle(.roundedBorder)
+                    .focused($editing, equals: .path)
                 TextField("Extension", text: $filter).frame(width: 82).textFieldStyle(.roundedBorder)
+                    .focused($editing, equals: .ext)
                 if model.mode == .exact {
                     Menu("Smart Select") {
                         Button("Keep oldest") { model.select(rows, newest: false) }
@@ -177,7 +189,7 @@ struct FinderView: View {
             if rows.isEmpty {
                 Text("No sets match these filters").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                FileReview(rows: rows, preview: $preview)
+                FileReview(rows: rows, preview: $preview, editingFilter: editing != nil)
             }
             if model.mode != .apps {
                 Divider()
@@ -202,7 +214,7 @@ struct FinderView: View {
                 .font(.callout).foregroundStyle(.secondary).lineLimit(1).help(model.status)
             Spacer()
             if !model.errors.isEmpty {
-                Button("\(model.errors.count) issues") { problems = true }.foregroundStyle(.orange)
+                Button(model.errors.count == 1 ? "1 issue" : "\(model.errors.count) issues") { problems = true }.foregroundStyle(.orange)
             }
             if !model.moves.isEmpty {
                 Button("Restore \(model.moves.count) moved files") { model.restore() }.disabled(model.busy)

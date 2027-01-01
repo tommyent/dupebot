@@ -53,6 +53,12 @@ struct Cluster: Identifiable {
     }
 }
 
+struct Issue: Identifiable {
+    let id = UUID()
+    let file: URL?
+    let message: String
+}
+
 struct DeletionReview: Identifiable {
     let id = UUID()
     let files: [TrashRefusal]
@@ -67,7 +73,7 @@ struct DeletionReview: Identifiable {
     @Published var scanner: Progress?
     @Published var moving = false
     @Published var status = ""
-    @Published var errors = [String]()
+    @Published var errors = [Issue]()
     @Published var moves = [Relocation]()
     @Published private(set) var deletionReview: DeletionReview?
     @Published var monitoring = false
@@ -120,7 +126,7 @@ struct DeletionReview: Identifiable {
                 self.scanner = nil
                 if progress.isCancelled { self.status = "Scan stopped"; return }
                 self.groups = rows
-                self.errors = result.errors
+                self.errors = result.errors.map { Issue(file: nil, message: $0) }
                 self.status = "\(result.count.formatted()) scanned   ·   \(rows.count.formatted()) \(rows.count == 1 ? "group" : "groups")   ·   \(elapsed)"
                 if automatic && rows.contains(where: { $0.items.contains { !previous.contains($0.id) } }) {
                     NSApp.requestUserAttention(.informationalRequest)
@@ -167,13 +173,13 @@ struct DeletionReview: Identifiable {
         let jobs = pairs
         DispatchQueue.global(qos: .userInitiated).async {
             var completed = [Relocation]()
-            var failures = [String]()
+            var failures = [Issue]()
             var refused = [TrashRefusal]()
             for (file, keeper) in jobs {
                 do { completed.append(try Cleanup.move(file, keeping: keeper, exact: exact, folder: destination)) }
                 catch let refusal as TrashRefusal { refused.append(refusal) }
                 catch {
-                    failures.append(file.path + " — " + error.localizedDescription)
+                    failures.append(Issue(file: file.url, message: error.localizedDescription))
                 }
             }
             self.finish(completed, failures: failures, undo: false, refused: refused)
@@ -184,16 +190,17 @@ struct DeletionReview: Identifiable {
         guard deletionReview?.id == review.id else { return }
         deletionReview = nil
         guard delete, mode == .exact else {
+            errors += review.files.map { Issue(file: $0.file.url, message: $0.reason) }
             status = "\(review.trashed) trashed   ·   \(review.files.count) left in place"
             return
         }
         moving = true
         let protectedPaths = protected
         DispatchQueue.global(qos: .userInitiated).async {
-            var skipped = [String]()
+            var skipped = [Issue]()
             for refusal in review.files {
                 do { try Cleanup.deleteConfirmed(refusal, protected: protectedPaths) }
-                catch { skipped.append(refusal.file.path + " — " + error.localizedDescription) }
+                catch { skipped.append(Issue(file: refusal.file.url, message: error.localizedDescription)) }
             }
             let failures = skipped
             DispatchQueue.main.async {
@@ -209,15 +216,15 @@ struct DeletionReview: Identifiable {
         let history = moves
         DispatchQueue.global(qos: .userInitiated).async {
             var failed = [Relocation]()
-            var errors = [String]()
+            var errors = [Issue]()
             for entry in history.reversed() {
                 do { try Cleanup.restore(entry) }
-                catch { failed.append(entry); errors.append(entry.destination.path + " — " + error.localizedDescription) }
+                catch { failed.append(entry); errors.append(Issue(file: entry.destination, message: error.localizedDescription)) }
             }
             self.finish(failed, failures: errors, undo: true)
         }
     }
-    nonisolated private func finish(_ records: [Relocation], failures: [String], undo: Bool, refused: [TrashRefusal] = []) {
+    nonisolated private func finish(_ records: [Relocation], failures: [Issue], undo: Bool, refused: [TrashRefusal] = []) {
         DispatchQueue.main.async {
             self.moving = false
             self.clear()
