@@ -531,7 +531,7 @@ import ImageIO
         precondition(journal.load()[1].file.modified.tv_nsec == file.modified.tv_nsec, "lost part of the date")
     }
 
-    static func camera(_ folder: URL, _ kind: String) throws {
+    @MainActor static func camera(_ folder: URL, _ kind: String) throws {
         // Trash works on these drives, but nothing there renames without the risk of replacing a file. Restore copies.
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let image = folder.appendingPathComponent("disk.dmg").path, disk = folder.appendingPathComponent("disk")
@@ -557,6 +557,22 @@ import ImageIO
         precondition(FileManager.default.contentsEqual(atPath: moved.destination.path, andPath: pair[1].path), "the moved file didn't stay on \(kind)")
         var s = stat()
         precondition(lstat(pair[1].path, &s) == 0 && s.st_mtimespec.tv_sec == pair[1].modified.tv_sec, "lost the date on \(kind)")
+        // Restoring by copy makes a new file, so open and saved scans must not put the old entry back on screen.
+        try put(disk.appendingPathComponent("C/Fern.txt"), String(repeating: "moss", count: 400_000))
+        let library = Library()
+        library.add([disk])
+        library.mode = .name; library.scan(); settle(library)
+        library.mode = .exact; library.scan(); settle(library)
+        precondition(library.groups.count == 1 && library.groups[0].items.count == 3)
+        library.selected = [library.groups[0].items[2].id]
+        library.cleanup(to: nil); settle(library)
+        precondition(library.moves.count == 1 && library.groups[0].items.count == 2)
+        library.restore([library.moves[0]]); settle(library)
+        precondition(library.groups.count == 1 && library.groups[0].items.count == 2 && library.groups[0].items.allSatisfy(Cleanup.current),
+                     "put a copied file's old entry back on \(kind)")
+        precondition(library.status.contains("Scan again"), library.status)
+        library.mode = .name
+        precondition(library.groups.count == 1 && library.groups[0].items.count == 2 && library.status.contains("Scan again"), library.status)
     }
 
     static func counted(_ folder: URL) throws {

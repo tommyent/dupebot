@@ -432,24 +432,24 @@ struct DeletionReview: Identifiable {
         guard !busy, !entries.isEmpty else { return }
         moving = true; monitoring = false
         DispatchQueue.global(qos: .userInitiated).async {
-            var back = [Relocation](), lost = Set<String>(), failures = [Issue](), copies = 0
+            var movedBack = [Relocation](), lost = Set<String>(), failures = [Issue](), done = Set<String>(), copies = 0
             for entry in entries.reversed() {
                 do {
-                    if try Cleanup.restore(entry) { copies += 1 }
-                    back.append(entry)
+                    if try Cleanup.restore(entry) { copies += 1 } else { movedBack.append(entry) }
+                    done.insert(entry.id)
                 } catch {
                     if Cleanup.gone(entry) { lost.insert(entry.id) }
                     failures.append(Issue(file: lost.contains(entry.id) ? entry.file.url : entry.destination, message: error.localizedDescription))
                 }
             }
-            let restored = back, problems = failures, copied = copies, done = lost.union(back.map(\.id))
+            let restored = movedBack.count + copies, same = Set(movedBack.map { $0.file.id }), problems = failures, copied = copies, forget = done.union(lost)
             DispatchQueue.main.async {
                 self.moving = false
                 self.errors = problems
-                self.forget(done)
+                self.forget(forget)
                 // A copy is a new file, which the results on screen don't know.
-                let stale = self.updatePages(Set(restored.map { $0.file.id }), restoring: true) || copied > 0 && self.page.scanned
-                self.status = ["\(restored.count.formatted()) restored", copied > 0 ? "\(copied.formatted()) also left where they were moved" : "",
+                let stale = self.updatePages(same, restoring: true, stale: copied > 0)
+                self.status = ["\(restored.formatted()) restored", copied > 0 ? "\(copied.formatted()) also left where they were moved" : "",
                                stale ? "Scan again to refresh" : self.page.scanned ? self.left : ""]
                     .filter { !$0.isEmpty }.joined(separator: "   ·   ")
             }
@@ -475,14 +475,16 @@ struct DeletionReview: Identifiable {
         }
     }
 
-    // True when the open page was scanned after the move: it never saw the restored files, so it can't show them.
-    @discardableResult private func updatePages(_ ids: Set<Identity>, restoring: Bool) -> Bool {
-        guard !ids.isEmpty else { return false }
+    // True when the open page was scanned after the move, or a copy came back as a new file: results can't show it.
+    @discardableResult private func updatePages(_ ids: Set<Identity>, restoring: Bool, stale copied: Bool = false) -> Bool {
+        guard !ids.isEmpty || copied else { return false }
         func update(_ state: inout ScanPage) -> Bool {
-            let stale = restoring && state.scanned && !ids.isSubset(of: state.removed)
-            if restoring { state.removed.subtract(ids) }
-            else { state.removed.formUnion(ids) }
-            state.rebuild()
+            let stale = restoring && state.scanned && (copied || !ids.isSubset(of: state.removed))
+            if !ids.isEmpty {
+                if restoring { state.removed.subtract(ids) }
+                else { state.removed.formUnion(ids) }
+                state.rebuild()
+            }
             return stale
         }
         let stale = update(&page)

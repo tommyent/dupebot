@@ -210,7 +210,7 @@ struct FinderView: View {
 
     private var empty: some View {
         // Sets go once one copy is left, so after a cleanup an empty list means the work is done.
-        let finished = model.page.scanned && !model.page.removed.isEmpty
+        let finished = model.page.scanned && !model.page.removed.isEmpty && !model.status.contains("Scan again")
         return VStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 126, height: 126)
             Text(model.roots.isEmpty ? "Drop folders here" : !model.errors.isEmpty ? "Items needing attention" : finished ? "No duplicates left" : model.status.isEmpty ? "Ready to scan" : model.status.contains("scanned") ? "No matches found" : model.status)
