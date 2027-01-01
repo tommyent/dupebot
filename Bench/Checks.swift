@@ -53,6 +53,7 @@ import AppKit
         try visited(folder.appendingPathComponent("Visited"))
         try late(folder.appendingPathComponent("Late"))
         try markup(folder.appendingPathComponent("Markup"))
+        try vector(folder.appendingPathComponent("Vector"))
         arrows()
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -319,6 +320,16 @@ import AppKit
         for file in files(folder) {
             guard case .icon = PreviewContent.read(file) else { fatalError("showed the markup of \(file.name)") }
         }
+    }
+
+    @MainActor static func vector(_ folder: URL) throws {
+        // Image I/O has no SVG decoder.
+        try put(folder.appendingPathComponent("Fern.svg"), #"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"><rect width="90" height="90"/></svg>"#)
+        let file = files(folder)[0]
+        var image: CGImage?, done = false
+        Task { image = await ImageReader().load(file, side: 150); done = true }
+        while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(image != nil, "no preview for an SVG")
     }
 
     static func twice(_ folder: URL) throws {

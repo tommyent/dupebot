@@ -1,5 +1,6 @@
 import SwiftUI
 import ImageIO
+import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
 struct DeletionSheet: View {
@@ -268,13 +269,18 @@ struct FileImage: View {
 }
 
 // Separate serial readers keep queued thumbnails from blocking the active preview.
-private actor ImageReader {
-    func load(_ item: Item, side: Int) -> CGImage? {
+actor ImageReader {
+    func load(_ item: Item, side: Int) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: side,
             kCGImageSourceShouldCacheImmediately: true]
-        guard let source = CGImageSourceCreateWithURL(item.url as CFURL, nil), !Task.isCancelled else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        if let source = CGImageSourceCreateWithURL(item.url as CFURL, nil), !Task.isCancelled,
+           let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) { return image }
+        guard !Task.isCancelled else { return nil }
+        // Image I/O can't read SVG. Quick Look can.
+        let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: side, height: side),
+                                                   scale: 1, representationTypes: .thumbnail)
+        return try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).cgImage
     }
 }
