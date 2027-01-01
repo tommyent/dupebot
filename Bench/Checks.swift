@@ -1,6 +1,6 @@
 import AppKit
 
-// DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swiftc -swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library Sources/{Scanner,Media,Cleanup,Library,Review}.swift Bench/Checks.swift -o .build/checks && .build/checks
+// DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swiftc -swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library Sources/{Scanner,Media,Cleanup,Library,Review,Preview}.swift Bench/Checks.swift -o .build/checks && .build/checks
 @main struct Checks {
     @MainActor static func main() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("Sample")
@@ -48,6 +48,7 @@ import AppKit
         try fallback(folder.appendingPathComponent("Fallback"))
         try memory(folder.appendingPathComponent("Memory"))
         try aliases(folder.appendingPathComponent("Aliases"))
+        try browsing(folder.appendingPathComponent("Pages"))
         arrows()
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -185,6 +186,59 @@ import AppKit
         print("Trash cancellation, volume, mode, protection, missing and same-stat changed keeper passed")
     }
 
+    @MainActor static func browsing(_ folder: URL) throws {
+        let source = folder.appendingPathComponent("Source")
+        let review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["Brass", "Slate", "Stone"] {
+            let root = source.appendingPathComponent(name)
+            try put(root.appendingPathComponent("Notes/Draft.swift"), "struct Prism {}\n")
+            try put(root.appendingPathComponent("Nodes.csv"), "name,n\n\"First, last\",7\n")
+            try put(root.appendingPathComponent("Broken.zip"), "PK\u{05}\u{06}malformed")
+        }
+        try put(source.appendingPathComponent("Stone/.secret"), "different")
+        let library = Library()
+        func wait() { while library.busy { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) } }
+        library.add([source])
+        library.scan(); wait()
+        let exact = library.page.visible
+        precondition(exact.count == 3 && library.page.totals[.folder]?.count == 1)
+        library.setFilter(\.kind, .folder)
+        precondition(!library.canMove && Set(library.page.visible[0].items.map(\.name)) == ["Brass", "Slate"])
+        library.setFilter(\.kind, .all)
+        let row = exact[1], choose = row.items[1]
+        library.page.active = row.id
+        library.page.positions[row.id] = choose.id
+        library.keep(choose, in: row)
+        library.mode = .name
+        precondition(library.page.visible.isEmpty && library.selected.isEmpty)
+        library.scan(); wait()
+        precondition(library.page.visible.count == 3)
+        library.mode = .exact
+        precondition(library.page.active == row.id && library.page.positions[row.id] == choose.id && library.selected.count == 2)
+        library.cleanup(to: review); wait()
+        precondition(library.moves.count == 2 && library.errors.isEmpty)
+        precondition(library.page.visible.count == 2 && library.page.active == exact[2].id)
+        precondition(library.page.totals[.folder] == nil && Cleanup.current(choose))
+        library.mode = .name
+        precondition(library.page.visible.count == 2)
+        library.restore(); wait()
+        precondition(library.page.visible.count == 3 && library.moves.isEmpty)
+        library.mode = .exact
+        precondition(library.page.visible.count == 3 && library.page.totals[.folder]?.count == 1)
+        library.setFilter(\.ext, "CSV")
+        guard case let .table(rows) = PreviewContent.read(library.page.visible[0].items[0]) else { fatalError() }
+        precondition(rows == [["name","n"],["First, last","7"]])
+        library.mode = .images
+        library.mode = .exact
+        precondition(library.page.ext == "CSV" && library.page.visible.count == 1)
+        library.setFilter(\.ext, "swift")
+        guard case .text("struct Prism {}\n", false) = PreviewContent.read(library.page.visible[0].items[0]) else { fatalError() }
+        library.setFilter(\.ext, "zip")
+        guard case .icon = PreviewContent.read(library.page.visible[0].items[0]) else { fatalError() }
+        print("Mode cache, folder contents, filters, next set, undo across modes and previews passed")
+    }
+
     static func twice(_ folder: URL) throws {
         // One share mounted under two names shows each file as a copy of itself, with the same file number on two devices.
         // Two attached copies of one disk image look the same. Permanent deletion must not be offered.
@@ -218,6 +272,7 @@ import AppKit
                 timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
             return ArrowKeys.offset(event, responder: responder, sheet: sheet)
         }
+        precondition(offset(49) == 0 && offset(49, [], NSTextView()) == nil)
         precondition(offset(123) == -1 && offset(124) == 1 && offset(124, [], NSView()) == 1 && offset(124, .capsLock) == 1)
         precondition(offset(125) == nil && offset(126) == nil, "took the list's own arrows")
         precondition(offset(124, [], NSTextView()) == nil, "took an arrow from a text field")

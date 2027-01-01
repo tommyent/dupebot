@@ -39,11 +39,14 @@ struct Item: Identifiable {
 
 struct Report {
     var groups: [[Item]] = []
+    var folders: [[Item]] = []
+    var applications: [[Item]] = []
     var errors: [String] = []
     var count = 0
 }
 
 struct Options {
+    var includeContainers = false
     var minimum: Int64 = 1
     var ignored: Set<String> = []
     var extensions: Set<String> = []
@@ -67,6 +70,8 @@ final class ScannerEngine {
         var seen = Set<Identity>()
         var files = [Item]()
         var pending = roots.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path }
+        let containers = mode == .exact && options.includeContainers
+        var tree = FolderIndex()
         var apps = [String: [Item]]()
         let ignored = Set(options.ignored.map(pathKey))
         let capacity = 128 * 1024
@@ -84,7 +89,8 @@ final class ScannerEngine {
                 if ignored.contains(where: { isPath(key, within: $0) }) { continue }
             }
             let ext = (folder as NSString).pathExtension.lowercased()
-            if !(mode == .apps && ext == "app") && !ext.isEmpty && (packages.contains(ext) ||
+            let application = (mode == .apps || containers) && ext == "app"
+            if !application && !ext.isEmpty && (packages.contains(ext) ||
                 (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.isPackageKey]))?.isPackage == true) { continue }
             let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             guard fd >= 0 else { fail(folder + " — " + String(cString: strerror(errno))); continue }
@@ -93,17 +99,19 @@ final class ScannerEngine {
             guard fstat(fd, &dir) == 0 else { fail(folder); continue }
             let directoryID = Identity(device: dir.st_dev, inode: dir.st_ino)
             guard seen.insert(directoryID).inserted else { continue }
-            if mode == .apps && ext == "app" {
+            if application {
                 if let key = Bundle(path: folder)?.bundleIdentifier {
                     apps[key, default: []].append(Item(path: folder, id: directoryID, size: 0, modified: dir.st_mtimespec))
                 } else { fail(folder) }
                 continue
             }
+            var entryCount = 0
             let prefix = folder == "/" ? "/" : folder + "/"
             while !progress.isCancelled {
                 let n = getattrlistbulk(fd, &attrs, buffer, capacity, UInt64(FSOPT_PACK_INVAL_ATTRS))
-                if n < 0 { fail(folder + " — " + String(cString: strerror(errno))) }
+                if n < 0 { entryCount = -1; fail(folder + " — " + String(cString: strerror(errno))) }
                 if n <= 0 { break }
+                entryCount += Int(n)
                 var offset = 0
                 for _ in 0..<n {
                     // Darwin packs returned attributes in bit order on four-byte boundaries.
@@ -138,11 +146,19 @@ final class ScannerEngine {
                     }
                 }
             }
+            if containers && entryCount >= 0 {
+                tree.directories.append((Item(path: folder, id: directoryID, size: 0, modified: dir.st_mtimespec), entryCount))
+            }
         }
         report.count = files.count
         if progress.isCancelled { return report }
         switch mode {
-        case .exact: exact(files)
+        case .exact:
+            exact(files)
+            if containers && !progress.isCancelled {
+                report.folders = tree.matches(report.groups, progress: progress)
+                report.applications = apps.values.filter { $0.count > 1 }
+            }
         case .apps:
             report.count = apps.values.reduce(0) { $0 + $1.count }
             report.groups = apps.values.filter { $0.count > 1 }
@@ -253,5 +269,46 @@ final class ScannerEngine {
             }
             self.lock.withLock { self.report.groups.append(contentsOf: sets.values.flatMap { $0.filter { $0.count > 1 } }) }
         }
+    }
+}
+
+// Reuse exact file equivalence classes. Unmatched or skipped entries make the
+// entire containing tree ineligible, including hidden files, packages and links.
+private struct FolderIndex {
+    struct Part: Hashable {
+        let name: String
+        let token: Int
+    }
+    var directories: [(folder: Item, count: Int)] = []
+
+    func matches(_ files: [[Item]], progress: Progress) -> [[Item]] {
+        var children = [String: [Part]](), sizes = [String: Int64]()
+        func record(_ item: Item, token: Int) {
+            let parent = (item.path as NSString).deletingLastPathComponent
+            children[parent, default: []].append(Part(name: item.name, token: token))
+            sizes[parent, default: 0] &+= item.size
+        }
+        for (id, group) in files.enumerated() {
+            if progress.isCancelled { return [] }
+            for item in group { record(item, token: id) }
+        }
+        var classes = [[Part]: Int](), buckets = [Int: [Item]]()
+        for (folder, count) in directories.sorted(by: { $0.folder.path.utf8.count > $1.folder.path.utf8.count }) {
+            if progress.isCancelled { return [] }
+            let parts = children.removeValue(forKey: folder.path) ?? []
+            guard parts.count == count else { continue }
+            let key = parts.sorted { $0.name < $1.name }
+            let token = classes[key] ?? -(classes.count + 1)
+            classes[key] = token
+            let item = Item(path: folder.path, id: folder.id, size: sizes[folder.path] ?? 0, modified: folder.modified)
+            record(item, token: token)
+            if item.size > 0 { buckets[token, default: []].append(item) }
+        }
+        // Only show outer copies so a nested folder isn't counted twice.
+        let duplicates = buckets.values.filter { $0.count > 1 }
+        let parents = Set(duplicates.flatMap { $0.map(\.path) })
+        return duplicates.map { group in
+            group.filter { !parents.contains(($0.path as NSString).deletingLastPathComponent) }
+        }.filter { $0.count > 1 }
     }
 }

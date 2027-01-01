@@ -47,29 +47,32 @@ struct FileReview: View {
     let rows: [Cluster]
     @Binding var preview: URL?
     let editingFilter: Bool
-    @State private var selection: Identity?
-    @State private var positions: [Identity: Int] = [:]
+    private var selection: Identity? { model.page.active }
     @FocusState private var focused: Bool
 
     var body: some View {
         let index = rows.firstIndex { $0.id == selection } ?? 0
         let row = rows[index]
-        let position = min(positions[row.id] ?? 0, row.items.count - 1)
+        let position = row.items.firstIndex { $0.id == model.page.positions[row.id] } ?? 0
         let file = row.items[position]
+        let kind = model.page.readOnly ? row.kind : Kind.classify(file)
         return HStack(spacing: 0) {
             ScrollViewReader { reader in
-                List(rows, selection: $selection) { set in
+                List(rows, selection: Binding(get: { selection }, set: { value in
+                    if let value, rows.contains(where: { $0.id == value }) { model.page.active = value }
+                })) { set in
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: set.items[0].name).lineLimit(1).truncationMode(.middle)
                         let count = set.items.lazy.filter { model.selected.contains($0.id) }.count
-                        Text("\(count) of \(set.items.count) selected")
+                        Text(model.canMove ? "\(count) of \(set.items.count) selected" : "\(set.items.count) matches")
                             .font(.caption).foregroundStyle(.secondary)
-                        if model.mode == .exact {
+                        if model.mode == .exact && model.canMove {
                             Text("\(bytes(set.bytes - set.items[0].size)) in extra copies")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }.padding(.vertical, 5).tag(set.id).id(set.id)
                 }.listStyle(.inset).focused($focused)
+                .onAppear { if let selection { reader.scrollTo(selection, anchor: .center) } }
                 .onChange(of: selection) { id in if let id { reader.scrollTo(id) } }
             }.frame(minWidth: 158, idealWidth: 212, maxWidth: 240)
             Divider()
@@ -78,9 +81,9 @@ struct FileReview: View {
                     Text("Set \(index + 1) of \(rows.count)   ·   File \(position + 1) of \(row.items.count)")
                         .font(.caption).monospacedDigit()
                     Spacer()
-                    Text("↑↓ Sets   ←→ Files").font(.caption).foregroundStyle(.secondary)
+                    Text("↑↓ Sets   ←→ Files   Space Preview").font(.caption).foregroundStyle(.secondary)
                 }
-                FileImage(file: file, side: 1400)
+                InlinePreview(file: file, kind: kind).id(file.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(.black.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
                     .contentShape(Rectangle()).onTapGesture { focused = true }
@@ -90,7 +93,7 @@ struct FileReview: View {
                     Text(verbatim: (file.path as NSString).deletingLastPathComponent)
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     HStack {
-                        if model.mode != .apps { Text(bytes(file.size)) }
+                        if kind != .app { Text(bytes(file.size)) }
                         Text(Date(timeIntervalSince1970: Double(file.modified.tv_sec)), style: .date)
                         Spacer()
                         Button("Quick Look") { preview = file.url }
@@ -103,11 +106,17 @@ struct FileReview: View {
                             ForEach(row.items.indices, id: \.self) { i in
                                 let member = row.items[i]
                                 Button {
-                                    positions[row.id] = i
+                                    model.page.positions[row.id] = member.id
                                     focused = true
                                 } label: {
                                     VStack(spacing: 3) {
-                                        FileImage(file: member, side: 150).frame(width: 86, height: 41)
+                                        Group {
+                                            if !model.page.readOnly && Kind.classify(member) == .image {
+                                                FileImage(file: member, side: 150)
+                                            } else {
+                                                FileIcon(file: member, kind: model.page.readOnly ? row.kind : Kind.classify(member))
+                                            }
+                                        }.frame(width: 86, height: 41)
                                         Text(verbatim: member.name).lineLimit(1).truncationMode(.middle).font(.caption2)
                                     }.padding(5).frame(width: 98)
                                         .background(i == position ? Color.accentColor.opacity(0.24) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
@@ -124,24 +133,28 @@ struct FileReview: View {
                             }
                         }
                     }.frame(height: 77)
+                        .onAppear { reader.scrollTo(file.id, anchor: .center) }
                         .onChange(of: file.id) { id in reader.scrollTo(id, anchor: .center) }
                 }
-                if model.mode != .apps { controls(row, file) }
+                if model.canMove { controls(row, file) }
             }.frame(minWidth: 355, maxWidth: .infinity).padding(.horizontal, 12).padding(.vertical, 8)
         }
         .background(ArrowKeys(step: step))
         .onAppear {
-            selection = row.id
             if !editingFilter { focused = true }
         }
-        .onChange(of: row.id) { selection = $0 }
         .onChange(of: file.id) { _ in if preview != nil { preview = file.url } }
     }
 
     private func step(_ offset: Int) {
         guard let row = rows.first(where: { $0.id == selection }) ?? rows.first else { return }
-        let next = min(positions[row.id] ?? 0, row.items.count - 1) + offset
-        if row.items.indices.contains(next) { positions[row.id] = next }
+        guard !model.busy else { return }
+        let position = row.items.firstIndex { $0.id == model.page.positions[row.id] } ?? 0
+        if offset == 0 {
+            preview = preview == nil ? row.items[position].url : nil
+        } else if row.items.indices.contains(position + offset) {
+            model.page.positions[row.id] = row.items[position + offset].id
+        }
     }
 
     @ViewBuilder private func actions(_ file: Item) -> some View {
@@ -185,6 +198,7 @@ struct ArrowKeys: NSViewRepresentable {
         guard !sheet, !(responder is NSText),
               event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) else { return nil }
         switch event.keyCode {
+        case 49: return event.isARepeat ? nil : 0
         case 123: return -1
         case 124: return 1
         default: return nil
@@ -219,7 +233,7 @@ struct ArrowKeys: NSViewRepresentable {
     }
 }
 
-private struct FileImage: View {
+struct FileImage: View {
     let file: Item
     let side: Int
     @State private var image: CGImage?

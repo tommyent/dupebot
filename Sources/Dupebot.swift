@@ -5,10 +5,10 @@ import QuickLook
 @main struct Dupebot: App {
     @StateObject private var library = Library()
     var body: some Scene {
-        Window("Dupebot", id: "main") {
+        Window(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Dupebot", id: "main") {
             FinderView().environmentObject(library)
         }
-        .defaultSize(width: 980, height: 690)
+        .defaultSize(width: 1080, height: 740)
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Add Folders…") { library.choose(library.add) }.keyboardShortcut("o").disabled(library.busy)
@@ -24,8 +24,9 @@ struct FinderView: View {
     @FocusState private var editing: FilterField?
     @EnvironmentObject private var model: Library
     @State private var preview: URL?
-    @State private var search = ""
-    @State private var filter = ""
+    private func field(_ key: WritableKeyPath<ScanPage, String>) -> Binding<String> {
+        Binding(get: { model.page[keyPath: key] }, set: { model.setFilter(key, $0) })
+    }
     @State private var options = false
     @State private var destination: URL?
     @State private var confirm = false
@@ -42,8 +43,8 @@ struct FinderView: View {
             VStack(spacing: 0) {
                 HStack {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text(model.mode.title).font(.title.bold())
-                        Text(model.mode.hint).foregroundStyle(.secondary)
+                        Text(model.page.readOnly ? model.page.kind.rawValue : model.mode.title).font(.title.bold())
+                        Text(model.page.kind == .folder ? "Matching names and file contents. Review folders in Finder." : model.page.kind == .app ? Mode.apps.hint : model.mode.hint).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if model.scanner != nil {
@@ -55,21 +56,22 @@ struct FinderView: View {
                     }
                 }.padding(20)
                 Divider()
-                if model.scanner != nil || model.moving {
+                if model.scanner != nil && model.groups.isEmpty {
                     VStack(spacing: 15) {
                         ProgressView()
-                        Text(model.moving ? "Updating files…" : model.scanner?.isCancelled == true ? "Waiting for current read to stop…" : "Scanning folders…")
+                        Text(model.scanner?.isCancelled == true ? "Waiting for current read to stop…" : "Scanning folders…")
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if model.groups.isEmpty {
                     empty
                 } else {
-                    results
+                    results.id(model.mode).disabled(model.busy)
+                        .overlay { if model.moving || model.scanner != nil { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
                 }
                 Divider()
                 footer
             }
         }
-        .frame(minWidth: 835, minHeight: 575)
+        .frame(minWidth: 875, minHeight: 595)
         .overlay { if targeted { RoundedRectangle(cornerRadius: 14).stroke(.tint, lineWidth: 4).allowsHitTesting(false) } }
         .dropDestination(for: URL.self) { urls, _ in
             guard !model.busy else { return false }
@@ -80,7 +82,8 @@ struct FinderView: View {
         .onReceive(timer) { _ in
             if model.monitoring && model.selected.isEmpty && !options && !confirm && !problems && preview == nil { model.scan(automatic: true) }
         }
-        .onChange(of: model.mode) { _ in model.clear(); search = ""; filter = "" }
+        .onChange(of: model.mode) { _ in preview = nil; editing = nil }
+        .onChange(of: model.page.visible.isEmpty) { if $0 { preview = nil } }
         .sheet(isPresented: $options) { SettingsView() }
         .sheet(item: Binding(get: { model.deletionReview }, set: { value in
             if value == nil, let active = model.deletionReview { model.resolve(active, delete: false) }
@@ -115,42 +118,78 @@ struct FinderView: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Find by").font(.headline).foregroundStyle(.secondary)
-            ForEach(Mode.allCases, id: \.self) { method in
-                Button { model.mode = method } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: method.icon).frame(width: 21)
-                        Text(method.title)
-                        Spacer()
-                    }.padding(.horizontal, 9).frame(height: 28)
-                        .background(model.mode == method ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 7))
-                        .foregroundStyle(model.mode == method ? Color.white : Color.primary)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-            Divider().padding(.vertical, 4)
-            HStack {
-                Text("Folders").font(.headline).foregroundStyle(.secondary)
-                Spacer()
-                Button { model.choose(model.add) } label: { Image(systemName: "plus") }.help("Add folders")
-            }
+            Picker("Find by", selection: $model.mode) {
+                ForEach(Mode.allCases, id: \.self) { method in
+                    Label(method.title + (model.hasScan(method) && method != model.mode ? "  •" : ""), systemImage: method.icon).tag(method)
+                }
+            }.labelsHidden().controlSize(.large).help("A dot marks a saved scan")
+            Divider()
             ScrollView {
-                ForEach(model.roots, id: \.self) { root in
+                VStack(alignment: .leading, spacing: 4) {
+                    if model.hasScan(model.mode) {
+                        Text("Results").font(.headline).foregroundStyle(.secondary).padding(.bottom, 5)
+                        ForEach(Kind.allCases, id: \.self) { kind in
+                            if kind == .all && model.mode != .apps || model.page.totals[kind] != nil || kind == model.page.kind {
+                                let total = model.page.totals[kind] ?? Totals()
+                                Button {
+                                    model.setFilter(\.kind, kind)
+                                } label: {
+                                    HStack(spacing: 7) {
+                                        Image(systemName: kind.icon).frame(width: 18)
+                                        Text(kind.rawValue).lineLimit(1)
+                                        Spacer(minLength: 2)
+                                        Text(model.mode == .exact && kind != .app ? bytes(total.size) : total.count.formatted())
+                                            .font(.caption.monospacedDigit()).opacity(0.86)
+                                    }.padding(.horizontal, 8).frame(height: 29)
+                                        .background(model.page.kind == kind ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 7))
+                                        .foregroundStyle(model.page.kind == kind ? Color.white : Color.primary)
+                                        .contentShape(Rectangle())
+                                }.buttonStyle(.plain).help("\(total.count) sets · Click to filter results")
+                            }
+                        }
+                        if model.mode == .exact {
+                            Text("Extra file sizes. Folders overlap files. Apps show sets by bundle ID.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
+                        }
+                        Divider().padding(.vertical, 8)
+                    }
                     HStack {
-                        Image(systemName: "folder.fill").foregroundStyle(.cyan)
-                        Text((root as NSString).lastPathComponent).lineLimit(1).help(root)
+                        Text("Scan Locations").font(.headline).foregroundStyle(.secondary)
                         Spacer()
-                        Button { model.roots.removeAll { $0 == root }; model.clear() } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                        }.buttonStyle(.plain).help("Remove from scan")
-                    }.padding(.vertical, 3)
+                        Button { model.choose(model.add) } label: { Image(systemName: "plus") }.help("Add folders")
+                    }.padding(.bottom, 5)
+                    if !model.roots.isEmpty {
+                        Text("Click a location to filter sets. Click again to show all locations.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(model.roots, id: \.self) { root in
+                        HStack {
+                            Button {
+                                model.setFilter(\.location, model.page.location == root ? nil : root)
+                            } label: {
+                                HStack {
+                                    Image(systemName: model.page.location == root ? "checkmark.circle.fill" : "folder.fill").foregroundStyle(.cyan)
+                                    Text((root as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 0)
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain).help(root)
+                            Button { NSWorkspace.shared.open(URL(fileURLWithPath: root, isDirectory: true)) } label: {
+                                Image(systemName: "arrow.up.forward.square")
+                            }.buttonStyle(.plain).help("Open folder in Finder")
+                            Button { model.roots.removeAll { $0 == root }; model.clear() } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                            }.buttonStyle(.plain).help("Remove from scan and clear cached results")
+                        }.padding(.vertical, 5)
+                    }
                 }
             }
+            Divider()
             Toggle("Monitor every 5 min", isOn: $model.monitoring).disabled(model.roots.isEmpty)
                 .help("Rescan while this window is open and nothing is selected.")
             Button { options = true } label: { Label("Scan options…", systemImage: "slider.horizontal.3") }
-                .buttonStyle(.plain).padding(.top, 6)
+                .buttonStyle(.plain)
         }.padding(16).disabled(model.busy)
     }
 
@@ -167,22 +206,26 @@ struct FinderView: View {
     }
 
     private var results: some View {
-        let rows = search.isEmpty && filter.isEmpty ? model.groups : model.groups.filter { row in
-            row.items.contains { (search.isEmpty || $0.path.localizedCaseInsensitiveContains(search)) &&
-                (filter.isEmpty || $0.url.pathExtension.lowercased() == filter) }
-        }
-        let chosen = model.groups.flatMap(\.items).filter { model.selected.contains($0.id) }
+        let rows = model.page.visible
+        let chosen = model.selected.isEmpty ? [] : rows.flatMap(\.items).filter { model.selected.contains($0.id) }
         return VStack(spacing: 0) {
             HStack {
-                TextField("Filter by name or path", text: $search).textFieldStyle(.roundedBorder)
+                TextField("Filter by name or path", text: field(\.search)).textFieldStyle(.roundedBorder)
                     .focused($editing, equals: .path)
-                TextField("Extension", text: $filter).frame(width: 82).textFieldStyle(.roundedBorder)
+                TextField("Extension", text: field(\.ext)).frame(width: 82).textFieldStyle(.roundedBorder)
                     .focused($editing, equals: .ext)
-                if model.mode == .exact {
+                if model.mode == .exact && model.canMove {
                     Menu("Smart Select") {
                         Button("Keep oldest") { model.select(rows, newest: false) }
                         Button("Keep newest") { model.select(rows, newest: true) }
                     }.fixedSize()
+                }
+                if !model.page.search.isEmpty || !model.page.ext.isEmpty || model.page.location != nil {
+                    Button("Reset filters") {
+                        model.setFilter(\.search, "")
+                        model.setFilter(\.ext, "")
+                        model.setFilter(\.location, nil)
+                    }
                 }
                 Button("Clear") { model.selected = [] }.disabled(chosen.isEmpty)
             }.padding(12)
@@ -191,7 +234,7 @@ struct FinderView: View {
             } else {
                 FileReview(rows: rows, preview: $preview, editingFilter: editing != nil)
             }
-            if model.mode != .apps {
+            if model.canMove {
                 Divider()
                 HStack {
                     Text("\(chosen.count) selected  ·  \(bytes(chosen.reduce(0) { $0 &+ $1.size }))").monospacedDigit()
@@ -204,7 +247,7 @@ struct FinderView: View {
                     }
                 }.padding(12)
             }
-        }.onChange(of: search) { _ in model.selected = [] }.onChange(of: filter) { _ in model.selected = [] }
+        }
     }
 
 
@@ -217,7 +260,7 @@ struct FinderView: View {
                 Button(model.errors.count == 1 ? "1 issue" : "\(model.errors.count) issues") { problems = true }.foregroundStyle(.orange)
             }
             if !model.moves.isEmpty {
-                Button("Restore \(model.moves.count) moved files") { model.restore() }.disabled(model.busy)
+                Button(model.moves.count == 1 ? "Restore 1 moved file" : "Restore \(model.moves.count) moved files") { model.restore() }.disabled(model.busy)
             }
         }.padding(.horizontal, 16).frame(height: 42)
     }
@@ -226,6 +269,8 @@ struct FinderView: View {
 struct SettingsView: View {
     @EnvironmentObject private var model: Library
     @Environment(\.dismiss) private var dismiss
+    @State private var original: [String] = []
+    private var settings: [String] { [String(model.minimum), model.extensions] + model.ignored + [""] + model.protected }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -241,9 +286,11 @@ struct SettingsView: View {
             folders("Always keep", paths: $model.protected, files: false)
             HStack {
                 Spacer()
-                Button("Done") { model.clear(); dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }.padding(22).frame(width: 520, height: 470)
+            .onAppear { original = settings }
+            .onDisappear { if original != settings { model.clear() } }
     }
 
     private func folders(_ title: String, paths: Binding<[String]>, files: Bool) -> some View {

@@ -6,7 +6,7 @@
 <key>CFBundleExecutable</key><string>Dupebot</string>
 <key>CFBundleIdentifier</key><string>com.tommyent.dupebot</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleVersion</key><string>6</string>
 <key>CFBundleShortVersionString</key><string>0.1</string>
 <key>CFBundleIconFile</key><string>Dupebot</string>
 <key>CFBundleIconName</key><string>Dupebot</string>

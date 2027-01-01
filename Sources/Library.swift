@@ -39,16 +39,131 @@ extension Mode {
 
 func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
 
+enum Kind: String, CaseIterable {
+    case all = "All files", image = "Images", document = "Documents", code = "Source code"
+    case archive = "Archives", audio = "Audio", video = "Video", other = "Other"
+    case folder = "Folders", app = "Applications"
+
+    var icon: String {
+        switch self {
+        case .all: "square.stack.3d.up"
+        case .image: "photo"
+        case .document: "doc.text"
+        case .code: "chevron.left.forwardslash.chevron.right"
+        case .archive: "archivebox"
+        case .audio: "music.note"
+        case .video: "film"
+        case .other: "doc"
+        case .app: "app.dashed"
+        case .folder: "folder"
+        }
+    }
+
+    static func classify(_ item: Item) -> Kind {
+        switch (item.name as NSString).pathExtension.lowercased() {
+        case "png","jpg","jpeg","tif","tiff","heic","heif","bmp","dng","webp","avif","gif","svg","psd","cr2","nef","raw","ico": .image
+        case "txt","md","log","rtf","pdf","csv","tsv","doc","docx","xls","xlsx","ppt","pptx","odt","ods","epub","pages","key","numbers": .document
+        case "swift","rs","go","py","c","cpp","hpp","h","cs","m","mm","sh","bash","zsh","pl","java","kt","js","jsx","ts","tsx","css","html","json","toml","rb","xml","yml","yaml","sql","php","lua","dart","vue": .code
+        case "zip","zipx","7z","tar","gz","bz2","rar","xz","tgz","zst","dmg","jar","cbz": .archive
+        case "mp3","m4a","opus","ogg","caf","aiff","aif","aac","flac","wav","alac": .audio
+        case "mp4","mkv","mov","webm","m4v","avi","wmv","mpg","mpeg": .video
+        default: .other
+        }
+    }
+}
+
+struct Totals {
+    var count = 0
+    var size: Int64 = 0
+}
+
+struct ScanPage {
+    var original = [Cluster]()
+    var removed = Set<Identity>()
+    var groups = [Cluster]()
+    var totals = [Kind: Totals]()
+    var visible = [Cluster]()
+    var selected = Set<Identity>()
+    var active: Identity?
+    var positions = [Identity: Identity]()
+    var status = ""
+    var errors = [Issue]()
+    var search = ""
+    var ext = ""
+    var kind = Kind.all
+    var location: String?
+
+    var readOnly: Bool { kind == .app || kind == .folder }
+
+    mutating func filter() {
+        let suffix = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+        let root = location.map(pathKey)
+        visible = groups.filter { row in
+            guard kind == .all ? row.kind != .app && row.kind != .folder : row.kind == kind else { return false }
+            if search.isEmpty && suffix.isEmpty && root == nil { return true }
+            return row.items.contains { item in
+                (root.map { isPath(pathKey(item.path), within: $0) } ?? true) &&
+                (search.isEmpty || item.path.localizedCaseInsensitiveContains(search)) &&
+                (suffix.isEmpty || (item.name as NSString).pathExtension.lowercased() == suffix)
+            }
+        }
+        if !visible.contains(where: { $0.id == active }) { active = visible.first?.id }
+        selected.formIntersection(visible.lazy.flatMap { $0.items.map(\.id) })
+    }
+
+    mutating func rebuild() {
+        let previous = visible.firstIndex { $0.id == active }
+        let old = active
+        var affected = Set<String>()
+        if !removed.isEmpty {
+            for row in original {
+                for item in row.items where removed.contains(item.id) {
+                    var path = (item.path as NSString).deletingLastPathComponent
+                    while !path.isEmpty && path != "/" && affected.insert(path).inserted {
+                        path = (path as NSString).deletingLastPathComponent
+                    }
+                }
+            }
+        }
+        groups = []
+        totals = [:]
+        for base in original {
+            var row = base
+            if !removed.isEmpty {
+                let kept = base.items.filter { !removed.contains($0.id) && !affected.contains($0.path) }
+                guard kept.count > 1 else { continue }
+                if kept.count != base.items.count { row = Cluster(kept, kind: base.kind, id: base.id) }
+            }
+            groups.append(row)
+            let size = row.bytes - row.items[0].size
+            totals[row.kind, default: Totals()].count += 1
+            totals[row.kind, default: Totals()].size &+= size
+            if row.kind != .app && row.kind != .folder {
+                totals[.all, default: Totals()].count += 1
+                totals[.all, default: Totals()].size &+= size
+            }
+        }
+        filter()
+        if let previous, old != active, !visible.isEmpty {
+            active = visible[min(previous, visible.count - 1)].id
+        }
+    }
+}
+
 struct Cluster: Identifiable {
     let items: [Item]
     let bytes: Int64
-    var id: Identity { items[0].id }
-    init(_ group: [Item]) {
+    let id: Identity
+    let kind: Kind
+    init(_ group: [Item]) { self.init(group, kind: nil) }
+    init(_ group: [Item], kind: Kind?, id: Identity? = nil) {
         items = group.sorted {
             if $0.modified.tv_sec != $1.modified.tv_sec { return $0.modified.tv_sec < $1.modified.tv_sec }
             if $0.name.count != $1.name.count { return $0.name.count < $1.name.count }
             return $0.path < $1.path
         }
+        self.id = id ?? items[0].id
+        self.kind = kind ?? Kind.classify(items[0])
         bytes = group.reduce(0) { $0 &+ $1.size }
     }
 }
@@ -67,13 +182,42 @@ struct DeletionReview: Identifiable {
 
 @MainActor final class Library: ObservableObject {
     @Published var roots = [String]()
-    @Published var mode = Mode.exact
-    @Published var groups = [Cluster]()
-    @Published var selected = Set<Identity>()
+    private var saved = [Mode: ScanPage]()
+    @Published var page = ScanPage()
+    @Published var mode = Mode.exact {
+        didSet {
+            guard mode != oldValue else { return }
+            saved[oldValue] = page
+            page = saved.removeValue(forKey: mode) ?? ScanPage(kind: mode == .apps ? .app : .all)
+            monitoring = false
+        }
+    }
+    var groups: [Cluster] { page.groups }
+    var selected: Set<Identity> {
+        get { page.selected }
+        set { page.selected = newValue }
+    }
+    var status: String {
+        get { page.status }
+        set { page.status = newValue }
+    }
+    var errors: [Issue] {
+        get { page.errors }
+        set { page.errors = newValue }
+    }
+    var canMove: Bool { !page.readOnly && mode != .apps }
+    func hasScan(_ method: Mode) -> Bool {
+        method == mode ? !status.isEmpty : saved[method]?.status.isEmpty == false
+    }
+    func setFilter<T>(_ key: WritableKeyPath<ScanPage, T>, _ value: T) {
+        var next = page
+        next[keyPath: key] = value
+        next.selected.removeAll()
+        next.filter()
+        page = next
+    }
     @Published var scanner: Progress?
     @Published var moving = false
-    @Published var status = ""
-    @Published var errors = [Issue]()
     @Published var moves = [Relocation]()
     @Published private(set) var deletionReview: DeletionReview?
     @Published var monitoring = false
@@ -91,12 +235,15 @@ struct DeletionReview: Identifiable {
     }
     var busy: Bool { scanner != nil || moving || deletionReview != nil }
     func clear() {
-        groups = []; selected = []; status = ""; errors = []; monitoring = false
+        saved.removeAll()
+        page = ScanPage(kind: mode == .apps ? .app : .all)
+        monitoring = false
     }
     func add(_ urls: [URL]) {
         guard !busy else { return }
-        clear()
+        let count = roots.count
         for url in urls where url.isFileURL && !roots.contains(url.path) { roots.append(url.path) }
+        if roots.count != count { clear() }
     }
     func choose(_ action: @escaping ([URL]) -> Void, multiple: Bool = true, files: Bool = false) {
         let panel = NSOpenPanel()
@@ -113,22 +260,29 @@ struct DeletionReview: Identifiable {
         let locations = roots, method = mode
         let excluded = extensions.lowercased().split(whereSeparator: { $0 == "," || $0.isWhitespace })
             .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
-        let opts = Options(minimum: Int64(min(1_000_000_000, max(0, minimum))) * 1024, ignored: Set(ignored), extensions: Set(excluded))
+        let opts = Options(includeContainers: true, minimum: Int64(min(1_000_000_000, max(0, minimum))) * 1024, ignored: Set(ignored), extensions: Set(excluded))
         let previous = automatic ? Set(groups.flatMap { $0.items.map(\.id) }) : []
-        groups = []; selected = []; errors = []; status = ""
         DispatchQueue.global(qos: .userInitiated).async {
             let start = Date()
             let result = ScannerEngine(progress: progress).run(roots: locations, mode: method, options: opts)
-            let rows = result.groups.map(Cluster.init).sorted { $0.bytes > $1.bytes }
+            var rows = result.groups.map { Cluster($0, kind: method == .apps ? .app : nil) }
+            rows += result.folders.map { Cluster($0, kind: .folder) }
+            rows += result.applications.map { Cluster($0, kind: .app) }
+            rows.sort { $0.bytes == $1.bytes ? $0.items[0].path < $1.items[0].path : $0.bytes > $1.bytes }
+            let sorted = rows
             let elapsed = String(format: "%.2f s", Date().timeIntervalSince(start))
             DispatchQueue.main.async {
                 guard self.scanner === progress else { return }
                 self.scanner = nil
                 if progress.isCancelled { self.status = "Scan stopped"; return }
-                self.groups = rows
+                self.page.original = sorted
+                self.page.removed.removeAll()
+                self.page.selected.removeAll()
+                self.page.positions = self.page.positions.filter { previous.contains($0.key) }
+                self.page.rebuild()
                 self.errors = result.errors.map { Issue(file: nil, message: $0) }
-                self.status = "\(result.count.formatted()) scanned   ·   \(rows.count.formatted()) \(rows.count == 1 ? "group" : "groups")   ·   \(elapsed)"
-                if automatic && rows.contains(where: { $0.items.contains { !previous.contains($0.id) } }) {
+                self.status = "\(result.count.formatted()) scanned   ·   \(sorted.count.formatted()) \(sorted.count == 1 ? "group" : "groups")   ·   \(elapsed)"
+                if automatic && sorted.contains(where: { $0.items.contains { !previous.contains($0.id) } }) {
                     NSApp.requestUserAttention(.informationalRequest)
                 }
             }
@@ -140,7 +294,7 @@ struct DeletionReview: Identifiable {
         return protected.contains { isPath(key, within: pathKey($0)) }
     }
     func select(_ rows: [Cluster], newest: Bool) {
-        guard mode == .exact else { return }
+        guard canMove, mode == .exact else { return }
         var ids = Set<Identity>()
         for row in rows {
             let keeper = row.items.first(where: isProtected) ?? (newest ? row.items.last! : row.items[0])
@@ -150,7 +304,7 @@ struct DeletionReview: Identifiable {
     }
 
     func keep(_ file: Item, in group: Cluster) {
-        guard !busy, mode == .exact, group.items.contains(where: { $0.id == file.id }) else { return }
+        guard !busy, canMove, mode == .exact, group.items.contains(where: { $0.id == file.id }) else { return }
         var next = selected.subtracting(group.items.map(\.id))
         for other in group.items where other.id != file.id && !isProtected(other) {
             next.insert(other.id)
@@ -159,9 +313,9 @@ struct DeletionReview: Identifiable {
     }
 
     func cleanup(to destination: URL?) {
-        guard !busy, mode != .apps, mode == .exact || destination != nil else { return }
+        guard !busy, canMove, mode == .exact || destination != nil else { return }
         var pairs = [(Item,Item)]()
-        for group in groups {
+        for group in page.visible where group.kind != .app && group.kind != .folder {
             guard let keep = group.items.first(where: { !selected.contains($0.id) }) else { return }
             for item in group.items where selected.contains(item.id) && !isProtected(item) {
                 pairs.append((item, keep))
@@ -198,12 +352,17 @@ struct DeletionReview: Identifiable {
         let protectedPaths = protected
         DispatchQueue.global(qos: .userInitiated).async {
             var skipped = [Issue]()
+            var deleted = Set<Identity>()
             for refusal in review.files {
-                do { try Cleanup.deleteConfirmed(refusal, protected: protectedPaths) }
+                do {
+                    try Cleanup.deleteConfirmed(refusal, protected: protectedPaths)
+                    deleted.insert(refusal.file.id)
+                }
                 catch { skipped.append(Issue(file: refusal.file.url, message: error.localizedDescription)) }
             }
-            let failures = skipped
+            let failures = skipped, removed = deleted
             DispatchQueue.main.async {
+                self.updatePages(removed, restoring: false)
                 self.errors += failures
                 self.status = "\(review.trashed) trashed   ·   \(review.files.count - failures.count) permanently deleted   ·   \(failures.count) skipped"
                 self.moving = false
@@ -224,14 +383,31 @@ struct DeletionReview: Identifiable {
             self.finish(failed, failures: errors, undo: true)
         }
     }
+    private func updatePages(_ ids: Set<Identity>, restoring: Bool) {
+        guard !ids.isEmpty else { return }
+        func update(_ state: inout ScanPage) {
+            if restoring { state.removed.subtract(ids) }
+            else { state.removed.formUnion(ids) }
+            state.rebuild()
+        }
+        update(&page)
+        for key in Array(saved.keys) {
+            update(&saved[key]!)
+            saved[key]?.status = "Updated after cleanup"
+        }
+    }
+
     nonisolated private func finish(_ records: [Relocation], failures: [Issue], undo: Bool, refused: [TrashRefusal] = []) {
         DispatchQueue.main.async {
             self.moving = false
-            self.clear()
+            let ids = Set(records.map { $0.file.id })
+            let changes = undo ? Set(self.moves.map { $0.file.id }).subtracting(ids) : ids
+            self.updatePages(changes, restoring: undo)
+            self.selected.removeAll()
             let count = undo ? self.moves.count - records.count : records.count
             self.moves = undo ? records : self.moves + records
             self.errors = failures
-            self.status = "\(count) \(undo ? "restored" : "moved")   ·   Scan again to refresh"
+            self.status = "\(count) \(undo ? "restored" : "moved")   ·   \(self.page.visible.count) sets in view"
             if !refused.isEmpty {
                 self.deletionReview = DeletionReview(files: refused, trashed: count)
             }
