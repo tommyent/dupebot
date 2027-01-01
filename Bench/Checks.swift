@@ -39,6 +39,7 @@ import Foundation
         precondition(!unavailable.errors.isEmpty)
         try hidden(folder.appendingPathComponent("Hidden"))
         try packages(folder.appendingPathComponent("Packages"))
+        try external(folder.appendingPathComponent("External"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -70,5 +71,43 @@ import Foundation
             try put(folder.appendingPathComponent(name).appendingPathComponent("plain.txt"), "moss")
         }
         precondition(ScannerEngine().run(roots: [folder.path], mode: .exact).count == 3, "skipped an ordinary folder with a dot")
+    }
+
+    static func hdiutil(_ arguments: [String]) throws {
+        let tool = Process()
+        tool.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        tool.arguments = arguments + ["-quiet"]
+        try tool.run()
+        tool.waitUntilExit()
+        precondition(tool.terminationStatus == 0, "hdiutil \(arguments)")
+    }
+
+    static func external(_ folder: URL) throws {
+        // ExFAT has no exclusive rename. Uses a small disk image of its own.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let image = folder.appendingPathComponent("disk.dmg").path, disk = folder.appendingPathComponent("disk")
+        try hdiutil(["create", "-size", "20m", "-fs", "ExFAT", "-volname", "DUPECHECK", image])
+        try hdiutil(["attach", "-nobrowse", "-mountpoint", disk.path, image])
+        defer { try? hdiutil(["detach", disk.path]) }
+        let review = disk.appendingPathComponent("Review")
+        try put(disk.appendingPathComponent("A/Fern.txt"), "moss")
+        try put(disk.appendingPathComponent("B/Fern.txt"), "moss")
+        try put(review.appendingPathComponent("Fern.txt"), "other")
+        let pair = ScannerEngine().run(roots: [disk.path], mode: .exact).groups[0]
+        for destination in [review, nil] {
+            let moved = try Cleanup.move(pair[1], keeping: pair[0], exact: true, folder: destination)
+            precondition(!FileManager.default.fileExists(atPath: pair[1].path))
+            try Cleanup.restore(moved)
+            precondition(Cleanup.current(pair[1]) && !FileManager.default.fileExists(atPath: moved.destination.path))
+        }
+        let untouched = try String(contentsOf: review.appendingPathComponent("Fern.txt"), encoding: .utf8)
+        precondition(untouched == "other", "overwrote a file on ExFAT")
+        do {
+            _ = try Cleanup.move(pair[1], keeping: pair[0], exact: true, folder: folder)
+            fatalError("moved to another volume")
+        } catch {
+            precondition(Cleanup.current(pair[1]))
+            precondition(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("Fern.txt").path), "left a placeholder")
+        }
     }
 }

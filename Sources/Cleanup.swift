@@ -49,8 +49,16 @@ enum Cleanup {
 
     private static func relocate(_ from: String, _ to: String) throws {
         // Same-volume rename only. Never overwrite or fall back to copy-and-delete.
-        guard renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        if renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 { return }
+        guard errno == ENOTSUP else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // ExFAT and FAT have no exclusive rename. Claim the name first, so only our own empty file is replaced.
+        let claim = open(to, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard claim >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(claim)
+        guard rename(from, to) == 0 else {
+            let code = errno
+            unlink(to)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
     }
 }
