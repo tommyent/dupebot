@@ -20,9 +20,20 @@ enum Cleanup {
         } else if folder == nil { throw CocoaError(.fileWriteNoPermission) }
         guard current(file), current(keeper) else { throw CocoaError(.fileReadUnknown) }
         if let folder {
-            let target = folder.appendingPathComponent(file.name, isDirectory: false)
-            try relocate(file.path, target.path)
-            return Relocation(file: file, destination: target)
+            guard folder.standardizedFileURL.path != file.url.deletingLastPathComponent().standardizedFileURL.path else { throw CocoaError(.fileWriteFileExists) }
+            let name = file.name as NSString
+            let suffix = name.pathExtension.isEmpty ? "" : "." + name.pathExtension
+            var target = folder.appendingPathComponent(file.name, isDirectory: false)
+            var n = 2
+            while true {
+                do {
+                    try relocate(file.path, target.path)
+                    return Relocation(file: file, destination: target)
+                } catch let error as POSIXError where error.code == .EEXIST {
+                    target = folder.appendingPathComponent("\(name.deletingPathExtension) \(n)\(suffix)", isDirectory: false)
+                    n += 1
+                }
+            }
         }
         var trash: NSURL?
         try FileManager.default.trashItem(at: file.url, resultingItemURL: &trash)

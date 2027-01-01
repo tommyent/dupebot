@@ -19,9 +19,16 @@ import Foundation
         try Cleanup.restore(moved)
         precondition(Cleanup.current(file))
         try Data("other".utf8).write(to: moved.destination, options: .withoutOverwriting)
+        // Copies often share a name: the second gets a free one, and what is there stays as it is.
+        let renamed = try Cleanup.move(file, keeping: keeper, exact: true, folder: destination)
+        precondition(renamed.destination != moved.destination && !Cleanup.current(file))
+        let untouched = try String(contentsOf: moved.destination, encoding: .utf8)
+        precondition(untouched == "other", "overwrote destination")
+        try Cleanup.restore(renamed)
+        precondition(Cleanup.current(file))
         do {
-            _ = try Cleanup.move(file, keeping: keeper, exact: true, folder: destination)
-            fatalError("overwrote destination")
+            _ = try Cleanup.move(file, keeping: keeper, exact: true, folder: folder)
+            fatalError("moved a file within its own folder")
         } catch { precondition(Cleanup.current(file)) }
         try Data("changed".utf8).write(to: keeper.url)
         do {
