@@ -55,8 +55,7 @@ VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIS
 BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
 # The deployment target: the oldest macOS the code builds for, never the newest one the Macs run.
 MINOS="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST")" || fail "Info.plist has no LSMinimumSystemVersion"
-# macOS draws an app in the look of the SDK its binary names (none of Liquid Glass below 26), and SwiftPM names
-# the deployment target there. The build records the real one before signing: Pulse's scripts/stamp-sdk.sh.
+# macOS draws an app in the look of the SDK its binary names (none of Liquid Glass below 26).
 SDK="$(xcrun --show-sdk-version)"
 STAMP="$(vtool -show-build "$APP/Contents/MacOS/$NAME")"
 print -r -- "$STAMP" | awk -v sdk="$SDK" -v minos="$MINOS" '
