@@ -387,18 +387,22 @@ struct DeletionReview: Identifiable {
             self.finish(failed, failures: errors, undo: true)
         }
     }
-    private func updatePages(_ ids: Set<Identity>, restoring: Bool) {
-        guard !ids.isEmpty else { return }
-        func update(_ state: inout ScanPage) {
+    // True when the open page was scanned after the move: it never saw the restored files, so it can't show them.
+    @discardableResult private func updatePages(_ ids: Set<Identity>, restoring: Bool) -> Bool {
+        guard !ids.isEmpty else { return false }
+        func update(_ state: inout ScanPage) -> Bool {
+            let stale = restoring && !ids.isSubset(of: state.removed)
             if restoring { state.removed.subtract(ids) }
             else { state.removed.formUnion(ids) }
             state.rebuild()
+            return stale
         }
-        update(&page)
+        let stale = update(&page)
         for key in Array(saved.keys) where saved[key]?.status.isEmpty == false {
-            update(&saved[key]!)
-            saved[key]?.status = "Updated after cleanup"
+            let stale = update(&saved[key]!)
+            saved[key]?.status = stale ? "Scan again to refresh" : "Updated after cleanup"
         }
+        return stale
     }
 
     nonisolated private func finish(_ records: [Relocation], failures: [Issue], undo: Bool, refused: [TrashRefusal] = []) {
@@ -406,12 +410,12 @@ struct DeletionReview: Identifiable {
             self.moving = false
             let ids = Set(records.map { $0.file.id })
             let changes = undo ? Set(self.moves.map { $0.file.id }).subtracting(ids) : ids
-            self.updatePages(changes, restoring: undo)
+            let stale = self.updatePages(changes, restoring: undo)
             self.selected.removeAll()
             let count = undo ? self.moves.count - records.count : records.count
             self.moves = undo ? records : self.moves + records
             self.errors = failures
-            self.status = "\(count) \(undo ? "restored" : "moved")   ·   \(self.page.visible.count) sets in view"
+            self.status = "\(count) \(undo ? "restored" : "moved")   ·   \(stale ? "Scan again to refresh" : "\(self.page.visible.count) sets in view")"
             if !refused.isEmpty {
                 self.deletionReview = DeletionReview(files: refused, trashed: count)
             }

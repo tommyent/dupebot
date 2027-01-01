@@ -51,6 +51,7 @@ import AppKit
         try browsing(folder.appendingPathComponent("Pages"))
         try orphaned(folder.appendingPathComponent("Orphaned"))
         try visited(folder.appendingPathComponent("Visited"))
+        try late(folder.appendingPathComponent("Late"))
         arrows()
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -279,6 +280,26 @@ import AppKit
         library.select(library.page.visible, newest: false)
         library.cleanup(to: review); settle(library)
         precondition(library.moves.count == 1 && !library.hasScan(.name), "marked an unscanned mode as scanned")
+    }
+
+    @MainActor static func late(_ folder: URL) throws {
+        // A scan made after a move never saw the moved files, so restoring them can't bring their sets back.
+        let source = folder.appendingPathComponent("Source"), review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["A/Fern.txt", "B/Fern.txt"] { try put(source.appendingPathComponent(name), "moss") }
+        let library = Library()
+        library.add([source]); library.scan(); settle(library)
+        library.select(library.page.visible, newest: false)
+        library.cleanup(to: review); settle(library)
+        library.mode = .name
+        library.scan(); settle(library)
+        library.mode = .exact
+        library.scan(); settle(library)
+        library.restore(); settle(library)
+        precondition(library.moves.isEmpty && library.groups.isEmpty)
+        precondition(library.status.contains("Scan again"), "said the results were current: \(library.status)")
+        library.mode = .name
+        precondition(library.status.contains("Scan again"), "said the saved results were current: \(library.status)")
     }
 
     static func twice(_ folder: URL) throws {
