@@ -89,32 +89,24 @@ import Foundation
     }
 
     static func external(_ folder: URL) throws {
-        // ExFAT has no exclusive rename. Uses a small disk image of its own.
+        // ExFAT has no exclusive rename, so a move is refused and both copies stay. Uses a small disk image of its own.
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let image = folder.appendingPathComponent("disk.dmg").path, disk = folder.appendingPathComponent("disk")
         try hdiutil(["create", "-size", "20m", "-fs", "ExFAT", "-volname", "DUPECHECK", image])
         try hdiutil(["attach", "-nobrowse", "-mountpoint", disk.path, image])
         defer { try? hdiutil(["detach", disk.path]) }
         let review = disk.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
         try put(disk.appendingPathComponent("A/Fern.txt"), "moss")
         try put(disk.appendingPathComponent("B/Fern.txt"), "moss")
-        try put(review.appendingPathComponent("Fern.txt"), "other")
         let pair = ScannerEngine().run(roots: [disk.path], mode: .exact).groups[0]
-        for destination in [review, nil] {
-            let moved = try Cleanup.move(pair[1], keeping: pair[0], exact: true, folder: destination)
-            precondition(!FileManager.default.fileExists(atPath: pair[1].path))
-            try Cleanup.restore(moved)
-            precondition(Cleanup.current(pair[1]) && !FileManager.default.fileExists(atPath: moved.destination.path))
-        }
-        let untouched = try String(contentsOf: review.appendingPathComponent("Fern.txt"), encoding: .utf8)
-        precondition(untouched == "other", "overwrote a file on ExFAT")
         do {
-            _ = try Cleanup.move(pair[1], keeping: pair[0], exact: true, folder: folder)
-            fatalError("moved to another volume")
-        } catch {
-            precondition(Cleanup.current(pair[1]))
-            precondition(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("Fern.txt").path), "left a placeholder")
-        }
+            _ = try Cleanup.move(pair[1], keeping: pair[0], exact: true, folder: review)
+            fatalError("moved without an exclusive rename")
+        } catch let error as POSIXError { precondition(error.code == .ENOTSUP) }
+        precondition(pair.allSatisfy(Cleanup.current))
+        let left = try FileManager.default.contentsOfDirectory(atPath: review.path)
+        precondition(left.isEmpty, "left something behind")
     }
 
     @MainActor static func batch(_ folder: URL) throws {
