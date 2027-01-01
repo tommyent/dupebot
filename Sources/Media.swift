@@ -124,8 +124,10 @@ enum Media {
     static func audio(_ url: URL) throws -> Signature? {
         let file = try AVAudioFile(forReading: url)
         let rate = file.processingFormat.sampleRate, channels = Int(file.processingFormat.channelCount)
+        // A damaged header can claim any rate, even one that is not a number.
+        guard (4000..<380_000).contains(rate) else { throw CocoaError(.fileReadCorruptFile) }
         let length = Int(rate * 0.68), points = 16, notes = 48
-        guard file.length > 0, rate > 4000, length < 1 << 18,
+        guard file.length > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(length)),
               let samples = buffer.floatChannelData else { throw CocoaError(.fileReadCorruptFile) }
         let power = vDSP_Length(ceil(log2(Double(length)))), size = 1 << Int(power)

@@ -623,5 +623,13 @@ import ImageIO
         try play("tune 1 thin.wav", rate: 22050, volume: 0.25, seed: 1)
         let found = sets(folder, .audio)
         precondition(found == [["tune 1.wav", "tune 1 thin.wav"]], "\(found)")
+        // A header can claim a sample rate that is not a number. That file is reported, and the scan goes on.
+        func big(_ value: some FixedWidthInteger) -> Data { withUnsafeBytes(of: value.bigEndian) { Data($0) } }
+        var caf = Data("caff".utf8) + big(UInt16(1)) + big(UInt16(0)) + Data("desc".utf8) + big(Int64(32))
+        caf += big(Double.nan.bitPattern) + Data("lpcm".utf8) + [0, 2, 1, 1, 16].reduce(Data()) { $0 + big(UInt32($1)) }
+        caf += Data("data".utf8) + big(Int64(200_004)) + Data(count: 200_004)
+        try caf.write(to: folder.appendingPathComponent("damaged.caf"))
+        let report = ScannerEngine().run(roots: [folder.path], mode: .audio)
+        precondition(report.groups.count == 1 && report.errors.count == 1, "\(report.errors)")
     }
 }
