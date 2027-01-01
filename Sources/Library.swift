@@ -395,7 +395,7 @@ struct DeletionReview: Identifiable {
             state.rebuild()
         }
         update(&page)
-        for key in Array(saved.keys) {
+        for key in Array(saved.keys) where saved[key]?.status.isEmpty == false {
             update(&saved[key]!)
             saved[key]?.status = "Updated after cleanup"
         }

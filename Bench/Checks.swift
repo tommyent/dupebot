@@ -50,6 +50,7 @@ import AppKit
         try aliases(folder.appendingPathComponent("Aliases"))
         try browsing(folder.appendingPathComponent("Pages"))
         try orphaned(folder.appendingPathComponent("Orphaned"))
+        try visited(folder.appendingPathComponent("Visited"))
         arrows()
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -263,6 +264,21 @@ import AppKit
         precondition(library.selected.count == 2, "dropped the choices in another set")
         library.cleanup(to: review); settle(library)
         precondition(library.moves.count == 3 && library.errors.isEmpty, "one set blocked the whole cleanup")
+    }
+
+    @MainActor static func visited(_ folder: URL) throws {
+        // A mode that was opened but never scanned has no results to update.
+        let source = folder.appendingPathComponent("Source"), review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["A", "B"] { try put(source.appendingPathComponent(name), "moss") }
+        let library = Library()
+        library.add([source])
+        library.mode = .name
+        library.mode = .exact
+        library.scan(); settle(library)
+        library.select(library.page.visible, newest: false)
+        library.cleanup(to: review); settle(library)
+        precondition(library.moves.count == 1 && !library.hasScan(.name), "marked an unscanned mode as scanned")
     }
 
     static func twice(_ folder: URL) throws {
