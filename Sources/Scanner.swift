@@ -49,6 +49,13 @@ struct Options {
     var extensions: Set<String> = []
 }
 
+// One folder can be written as /private/tmp or /tmp, and in any case on most disks. Compares text only: no disk access.
+func pathKey(_ path: String) -> String {
+    let alias = ["/private/tmp", "/private/var", "/private/etc"].contains { path == $0 || path.hasPrefix($0 + "/") }
+    return (alias ? String(path.dropFirst(8)) : path).lowercased()
+}
+func isPath(_ key: String, within folder: String) -> Bool { key == folder || key.hasPrefix(folder == "/" ? "/" : folder + "/") }
+
 final class ScannerEngine {
     private var report = Report()
     private let lock = NSLock()
@@ -61,6 +68,7 @@ final class ScannerEngine {
         var files = [Item]()
         var pending = roots.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path }
         var apps = [String: [Item]]()
+        let ignored = Set(options.ignored.map(pathKey))
         let capacity = 128 * 1024
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 8)
         defer { buffer.deallocate() }
@@ -71,7 +79,10 @@ final class ScannerEngine {
         attrs.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
         let packages = Set(["app","bundle","framework","photoslibrary","photolibrary","musiclibrary","migratedphotolibrary","pkg","rtfd","pages","numbers","key","sparsebundle","backupbundle","xcodeproj","xcworkspace","plugin","kext","appex","vst","logicx","fcpbundle","imovielibrary","vmwarevm","band","component","vst3","lrdata","lrlibrary","cocatalog","graffle","oo3"])
         while let folder = pending.popLast(), !progress.isCancelled {
-            if options.ignored.contains(where: { folder == $0 || folder.hasPrefix($0 + "/") }) { continue }
+            if !ignored.isEmpty {
+                let key = pathKey(folder)
+                if ignored.contains(where: { isPath(key, within: $0) }) { continue }
+            }
             let ext = (folder as NSString).pathExtension.lowercased()
             if !(mode == .apps && ext == "app") && !ext.isEmpty && (packages.contains(ext) ||
                 (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.isPackageKey]))?.isPackage == true) { continue }
@@ -112,7 +123,7 @@ final class ScannerEngine {
                     if bytes[0] == 46 || flags & UInt32(UF_HIDDEN) != 0 { continue }
                     guard let name = String(bytes: bytes, encoding: .utf8) else { fail(folder); continue }
                     let path = prefix + name
-                    if options.ignored.contains(path) { continue }
+                    if !ignored.isEmpty && ignored.contains(pathKey(path)) { continue }
                     if type == 2 { pending.append(path); continue }
                     if mode == .apps { continue }
                     guard length >= 76, returned.fileattr & attrs.fileattr != 0 else { fail(path); continue }

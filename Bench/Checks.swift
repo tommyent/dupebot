@@ -46,6 +46,7 @@ import Foundation
         try external(folder.appendingPathComponent("External"))
         try batch(folder.appendingPathComponent("Batch"))
         try memory(folder.appendingPathComponent("Memory"))
+        try aliases(folder.appendingPathComponent("Aliases"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -138,5 +139,27 @@ import Foundation
         precondition(ScannerEngine().run(roots: [folder.path], mode: .exact).groups.first?.count == 10)
         getrusage(RUSAGE_SELF, &end)
         precondition(end.ru_maxrss - start.ru_maxrss < 100 << 20, "kept \((end.ru_maxrss - start.ru_maxrss) >> 20) MB")
+    }
+
+    @MainActor static func aliases(_ folder: URL) throws {
+        // The same folder by its /private name, or written in another case, is still protected and still ignored.
+        let keep = folder.appendingPathComponent("Keep")
+        for name in ["a", "b"] { try put(keep.appendingPathComponent(name), "moss") }
+        try put(folder.appendingPathComponent("Keepsake/c"), "moss")
+        let path = keep.standardizedFileURL.path
+        precondition(path.hasPrefix("/var/"))
+        let library = Library(), saved = library.protected
+        defer { library.protected = saved }
+        let groups = ScannerEngine().run(roots: [folder.path], mode: .exact).groups.map(Cluster.init)
+        for alias in [path, "/private" + path, path.uppercased()] {
+            library.protected = [alias]
+            library.select(groups, newest: true)
+            let names = groups[0].items.filter { library.selected.contains($0.id) }.map(\.name)
+            precondition(names == ["c"], "selected \(names) with \(alias) protected")
+            for ignored in [alias, alias + "/a"] {
+                let count = ScannerEngine().run(roots: [folder.path], mode: .exact, options: Options(ignored: [ignored])).count
+                precondition(count == (ignored == alias ? 1 : 2), "scanned \(ignored)")
+            }
+        }
     }
 }

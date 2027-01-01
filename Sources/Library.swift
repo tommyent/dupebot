@@ -122,7 +122,9 @@ struct Cluster: Identifiable {
         }
     }
     func isProtected(_ item: Item) -> Bool {
-        protected.contains { item.path == $0 || item.path.hasPrefix($0 + "/") }
+        guard !protected.isEmpty else { return false }
+        let key = pathKey(item.path)
+        return protected.contains { isPath(key, within: pathKey($0)) }
     }
     func select(_ rows: [Cluster], newest: Bool) {
         guard mode == .exact else { return }
