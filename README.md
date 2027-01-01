@@ -73,7 +73,8 @@ Run the checks, which use temporary files and small disk images:
 
 ```sh
 mkdir -p .build
-xcrun swiftc -swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library \
+DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}" \
+  xcrun swiftc -swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library \
   Sources/{Scanner,Media,Cleanup,Library,Review,Preview}.swift Bench/Checks.swift -o .build/checks
 .build/checks
 ```
