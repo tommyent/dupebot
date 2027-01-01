@@ -31,6 +31,7 @@ import Foundation
         let unavailable = ScannerEngine().run(roots: [folder.appendingPathComponent("missing").path], mode: .exact)
         precondition(!unavailable.errors.isEmpty)
         try hidden(folder.appendingPathComponent("Hidden"))
+        try packages(folder.appendingPathComponent("Packages"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -49,5 +50,18 @@ import Foundation
         try library.setResourceValues(values)
         precondition(ScannerEngine().run(roots: [folder.path], mode: .exact).groups.isEmpty, "scanned a hidden folder")
         precondition(ScannerEngine().run(roots: [library.path], mode: .exact).count == 1, "skipped a hidden folder chosen as root")
+    }
+
+    static func packages(_ folder: URL) throws {
+        // Part of a document, plug-in or catalog is not a spare copy, also when its own app isn't installed.
+        for name in ["Song.band", "Reverb.component", "Synth.vst3", "Photos.lrdata", "Build.xcarchive", "Script.scptd"] {
+            let inside = folder.appendingPathComponent(name).appendingPathComponent("Contents/part.bin")
+            try put(inside, "moss")
+            precondition(ScannerEngine().run(roots: [folder.path], mode: .exact).count == 0, "looked inside \(name)")
+        }
+        for name in ["three.js", "Site v1.2", "example.com"] {
+            try put(folder.appendingPathComponent(name).appendingPathComponent("plain.txt"), "moss")
+        }
+        precondition(ScannerEngine().run(roots: [folder.path], mode: .exact).count == 3, "skipped an ordinary folder with a dot")
     }
 }

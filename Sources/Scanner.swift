@@ -69,11 +69,12 @@ final class ScannerEngine {
         attrs.commonattr = ATTR_CMN_RETURNED_ATTRS | attrgroup_t(ATTR_CMN_NAME | ATTR_CMN_DEVID |
             ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID)
         attrs.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
-        let packages = Set(["app","bundle","framework","photoslibrary","photolibrary","musiclibrary","migratedphotolibrary","pkg","rtfd","pages","numbers","key","sparsebundle","backupbundle","xcodeproj","xcworkspace","plugin","kext","appex","vst","logicx","fcpbundle","imovielibrary","vmwarevm"])
+        let packages = Set(["app","bundle","framework","photoslibrary","photolibrary","musiclibrary","migratedphotolibrary","pkg","rtfd","pages","numbers","key","sparsebundle","backupbundle","xcodeproj","xcworkspace","plugin","kext","appex","vst","logicx","fcpbundle","imovielibrary","vmwarevm","band","component","vst3","lrdata","lrlibrary","cocatalog","graffle","oo3"])
         while let folder = pending.popLast(), !progress.isCancelled {
             if options.ignored.contains(where: { folder == $0 || folder.hasPrefix($0 + "/") }) { continue }
             let ext = (folder as NSString).pathExtension.lowercased()
-            if packages.contains(ext) && !(mode == .apps && ext == "app") { continue }
+            if !(mode == .apps && ext == "app") && !ext.isEmpty && (packages.contains(ext) ||
+                (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.isPackageKey]))?.isPackage == true) { continue }
             let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             guard fd >= 0 else { fail(folder + " — " + String(cString: strerror(errno))); continue }
             defer { close(fd) }
