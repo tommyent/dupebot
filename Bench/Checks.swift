@@ -107,6 +107,13 @@ import Foundation
             fatalError("moved without an exclusive rename")
         } catch let error as POSIXError { precondition(error.code == .ENOTSUP) }
         precondition(pair.allSatisfy(Cleanup.current))
+        for name in ["A", "B"] { try put(folder.appendingPathComponent("Here/\(name)"), "moss") }
+        let here = ScannerEngine().run(roots: [folder.appendingPathComponent("Here").path], mode: .exact).groups[0]
+        do {
+            _ = try Cleanup.move(here[1], keeping: here[0], exact: true, folder: review)
+            fatalError("moved to another volume")
+        } catch { precondition(error.localizedDescription.contains("same volume"), error.localizedDescription) }
+        precondition(here.allSatisfy(Cleanup.current))
         let left = try FileManager.default.contentsOfDirectory(atPath: review.path)
         precondition(left.isEmpty, "left something behind")
     }

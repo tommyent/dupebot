@@ -122,6 +122,9 @@ enum Cleanup {
     private static func relocate(_ from: String, _ to: String) throws {
         // Same-volume rename only. Never overwrite or fall back to copy-and-delete.
         guard renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 else {
+            if errno == EXDEV {
+                throw POSIXError(.EXDEV, userInfo: [NSLocalizedDescriptionKey: "Choose a folder on the same volume."])
+            }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }
