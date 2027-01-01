@@ -144,6 +144,10 @@ struct ScanPage {
             }
         }
         filter()
+        // Cleanup in another mode can move the copy a set was going to keep. Ask again for that set.
+        for row in visible where row.items.allSatisfy({ selected.contains($0.id) }) {
+            selected.subtract(row.items.map(\.id))
+        }
         if let previous, old != active, !visible.isEmpty {
             active = visible[min(previous, visible.count - 1)].id
         }

@@ -49,6 +49,7 @@ import AppKit
         try memory(folder.appendingPathComponent("Memory"))
         try aliases(folder.appendingPathComponent("Aliases"))
         try browsing(folder.appendingPathComponent("Pages"))
+        try orphaned(folder.appendingPathComponent("Orphaned"))
         arrows()
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -237,6 +238,31 @@ import AppKit
         library.setFilter(\.ext, "zip")
         guard case .icon = PreviewContent.read(library.page.visible[0].items[0]) else { fatalError() }
         print("Mode cache, folder contents, filters, next set, undo across modes and previews passed")
+    }
+
+    @MainActor static func settle(_ library: Library) {
+        while library.busy { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    }
+
+    @MainActor static func orphaned(_ folder: URL) throws {
+        // Another mode can move the copy a saved selection meant to keep. What is left of that set must not all stay selected.
+        let source = folder.appendingPathComponent("Source"), review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["A", "B", "C"] { for file in ["Fern.txt", "Moss.txt"] { try put(source.appendingPathComponent("\(name)/\(file)"), file) } }
+        let library = Library()
+        library.add([source]); library.scan(); settle(library)
+        library.select(library.page.visible, newest: false)
+        let row = library.page.visible[0], keeper = row.items[0]
+        library.mode = .name
+        library.scan(); settle(library)
+        library.selected = [keeper.id]
+        library.cleanup(to: review); settle(library)
+        library.mode = .exact
+        let left = library.page.visible.first { $0.id == row.id }!
+        precondition(left.items.count == 2 && left.items.contains { !library.selected.contains($0.id) }, "selected every copy left")
+        precondition(library.selected.count == 2, "dropped the choices in another set")
+        library.cleanup(to: review); settle(library)
+        precondition(library.moves.count == 3 && library.errors.isEmpty, "one set blocked the whole cleanup")
     }
 
     static func twice(_ folder: URL) throws {
