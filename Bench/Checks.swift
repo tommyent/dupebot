@@ -38,6 +38,9 @@ import Foundation
         } catch { precondition(Cleanup.current(file)) }
         let unavailable = ScannerEngine().run(roots: [folder.appendingPathComponent("missing").path], mode: .exact)
         precondition(!unavailable.errors.isEmpty)
+        // A year in brackets tells two films apart. A copy number doesn't.
+        precondition(ScannerEngine.normalized("Dune (1984).mkv") != ScannerEngine.normalized("Dune (2021).mkv"), "dropped the year")
+        precondition(ScannerEngine.normalized("Dune (12).mkv") == ScannerEngine.normalized("dune copy 2.mkv"))
         try hidden(folder.appendingPathComponent("Hidden"))
         try packages(folder.appendingPathComponent("Packages"))
         try external(folder.appendingPathComponent("External"))

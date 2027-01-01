@@ -147,7 +147,7 @@ final class ScannerEngine {
         return report
     }
 
-    private static let suffix = try! NSRegularExpression(pattern: #"(?:[ _.-]+copy(?: \d+)?|\s*\(\d+\))+$"#)
+    private static let suffix = try! NSRegularExpression(pattern: #"(?:[ _.-]+copy(?: \d+)?|\s*\(\d{1,3}\))+$"#)
     static func normalized(_ name: String) -> String {
         let folded = name.folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX")) as NSString
         let stem = folded.deletingPathExtension
