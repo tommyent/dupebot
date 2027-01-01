@@ -86,7 +86,8 @@ enum Cleanup {
         } catch POSIXError.ECANCELED {
             throw POSIXError(.ECANCELED)
         } catch {
-            guard trash == nil, current(file), current(keeper),
+            // A share mounted under two names shows one file as two copies with the same file number.
+            guard trash == nil, current(file), current(keeper), file.id.inode != keeper.id.inode,
                   let id = volume(file), volumes.contains(id) else { throw error }
             throw TrashRefusal(file, keeper, error)
         }

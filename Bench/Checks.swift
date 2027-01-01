@@ -49,6 +49,7 @@ import AppKit
         try memory(folder.appendingPathComponent("Memory"))
         try aliases(folder.appendingPathComponent("Aliases"))
         arrows()
+        try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -181,6 +182,32 @@ import AppKit
         try FileManager.default.moveItem(at: keeper.url, to: folder.appendingPathComponent("Moved"))
         blocked(allowed)
         print("Trash cancellation, volume, mode, protection, missing and same-stat changed keeper passed")
+    }
+
+    static func twice(_ folder: URL) throws {
+        // One share mounted under two names shows each file as a copy of itself, with the same file number on two devices.
+        // Two attached copies of one disk image look the same. Permanent deletion must not be offered.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let disks = ["one", "two"].map { folder.appendingPathComponent($0) }
+        let images = disks.map { $0.appendingPathExtension("dmg") }
+        try hdiutil(["create", "-size", "5m", "-fs", "HFS+", "-volname", "DUPETWICE", images[0].path])
+        try hdiutil(["attach", "-nobrowse", "-mountpoint", disks[0].path, images[0].path])
+        do {
+            defer { try? hdiutil(["detach", disks[0].path]) }
+            try put(disks[0].appendingPathComponent("Fern.txt"), "moss")
+        }
+        try FileManager.default.copyItem(at: images[0], to: images[1])
+        defer { for disk in disks { try? hdiutil(["detach", disk.path]) } }
+        for (disk, image) in zip(disks, images) { try hdiutil(["attach", "-nobrowse", "-mountpoint", disk.path, image.path]) }
+        let pair = ScannerEngine().run(roots: disks.map(\.path), mode: .exact).groups[0]
+        precondition(pair.count == 2 && pair[0].id.inode == pair[1].id.inode && pair[0].id.device != pair[1].id.device)
+        var offered = false
+        do {
+            _ = try Cleanup.move(pair[0], keeping: pair[1], exact: true, folder: nil, volumes: [Cleanup.volume(pair[0])!]) {
+                _, _ in throw CocoaError(.featureUnsupported)
+            }
+        } catch is TrashRefusal { offered = true } catch {}
+        if offered { throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "Offered to delete a file that may be its own kept copy"]) }
     }
 
     @MainActor static func arrows() {
