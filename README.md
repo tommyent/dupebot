@@ -4,7 +4,7 @@ Dupebot finds duplicate files on your Mac, shows you every copy side by side and
 
 macOS 13 or later, Apple silicon. Free, with no account. Dupebot makes no network connections of its own.
 
-[**Download Dupebot**](https://github.com/tommyent/dupebot/releases/latest)
+[**Download Dupebot**](https://github.com/tommyent/dupebot/releases/latest) · [Website](https://tommyent.github.io/dupebot/)
 
 ![Dupebot showing a set of four copies of one photo, with the copies to remove marked](docs/review.png)
 
