@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Dupebot</string>
+<key>CFBundleDisplayName</key><string>Dupebot</string>
+<key>CFBundleExecutable</key><string>Dupebot</string>
+<key>CFBundleIdentifier</key><string>com.tommyent.dupebot</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleIconFile</key><string>Dupebot</string>
+<key>CFBundleIconName</key><string>Dupebot</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSNetworkVolumesUsageDescription</key><string>Scan the folders you choose on network drives.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>Scan the folders you choose on external drives.</string>
+</dict></plist>

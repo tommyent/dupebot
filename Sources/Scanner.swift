@@ -1,0 +1,243 @@
+import Foundation
+import Darwin
+import CryptoKit
+
+enum Mode: String, CaseIterable {
+    case exact, name, fuzzy, size, images, audio, apps
+}
+
+struct Identity: Hashable {
+    let device: Int32
+    let inode: UInt64
+}
+
+struct Item: Identifiable {
+    let path: String
+    let id: Identity
+    let size: Int64
+    let modified: timespec
+    var name: String { String(path.split(separator: "/").last ?? "") }
+    var url: URL { URL(fileURLWithPath: path, isDirectory: false) }
+
+    func matches(_ s: stat) -> Bool {
+        s.st_mode & S_IFMT == S_IFREG && s.st_dev == id.device && s.st_ino == id.inode &&
+        s.st_size == size && s.st_mtimespec.tv_sec == modified.tv_sec &&
+        s.st_mtimespec.tv_nsec == modified.tv_nsec
+    }
+
+    func read<T>(_ body: (Int32) throws -> T) throws -> T {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        defer { close(fd) }
+        var s = stat()
+        guard fstat(fd, &s) == 0, matches(s) else { throw CocoaError(.fileReadUnknown) }
+        let result = try body(fd)
+        guard fstat(fd, &s) == 0, matches(s) else { throw CocoaError(.fileReadUnknown) }
+        return result
+    }
+}
+
+struct Report {
+    var groups: [[Item]] = []
+    var errors: [String] = []
+    var count = 0
+}
+
+struct Options {
+    var minimum: Int64 = 1
+    var ignored: Set<String> = []
+    var extensions: Set<String> = []
+}
+
+final class ScannerEngine {
+    private var report = Report()
+    private let lock = NSLock()
+    let progress: Progress
+    init(progress: Progress = Progress(totalUnitCount: -1)) { self.progress = progress }
+    private func fail(_ message: String) { lock.withLock { report.errors.append(message) } }
+
+    func run(roots: [String], mode: Mode, options: Options = Options()) -> Report {
+        var seen = Set<Identity>()
+        var files = [Item]()
+        var pending = roots.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path }
+        var apps = [String: [Item]]()
+        let capacity = 128 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 8)
+        defer { buffer.deallocate() }
+        var attrs = attrlist()
+        attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attrs.commonattr = ATTR_CMN_RETURNED_ATTRS | attrgroup_t(ATTR_CMN_NAME | ATTR_CMN_DEVID |
+            ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID)
+        attrs.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
+        let packages = Set(["app","bundle","framework","photoslibrary","photolibrary","musiclibrary","migratedphotolibrary","pkg","rtfd","pages","numbers","key","sparsebundle","backupbundle","xcodeproj","xcworkspace","plugin","kext","appex","vst","logicx","fcpbundle","imovielibrary","vmwarevm"])
+        while let folder = pending.popLast(), !progress.isCancelled {
+            if options.ignored.contains(where: { folder == $0 || folder.hasPrefix($0 + "/") }) { continue }
+            let ext = (folder as NSString).pathExtension.lowercased()
+            if packages.contains(ext) && !(mode == .apps && ext == "app") { continue }
+            let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard fd >= 0 else { fail(folder + " — " + String(cString: strerror(errno))); continue }
+            defer { close(fd) }
+            var dir = stat()
+            guard fstat(fd, &dir) == 0 else { fail(folder); continue }
+            let directoryID = Identity(device: dir.st_dev, inode: dir.st_ino)
+            guard seen.insert(directoryID).inserted else { continue }
+            if mode == .apps && ext == "app" {
+                if let key = Bundle(path: folder)?.bundleIdentifier {
+                    apps[key, default: []].append(Item(path: folder, id: directoryID, size: 0, modified: dir.st_mtimespec))
+                } else { fail(folder) }
+                continue
+            }
+            let prefix = folder == "/" ? "/" : folder + "/"
+            while !progress.isCancelled {
+                let n = getattrlistbulk(fd, &attrs, buffer, capacity, UInt64(FSOPT_PACK_INVAL_ATTRS))
+                if n < 0 { fail(folder + " — " + String(cString: strerror(errno))) }
+                if n <= 0 { break }
+                var offset = 0
+                for _ in 0..<n {
+                    // Darwin packs returned attributes in bit order on four-byte boundaries.
+                    let p = buffer.advanced(by: offset)
+                    let length = Int(p.loadUnaligned(as: UInt32.self))
+                    offset += length
+                    guard length >= 68, offset <= capacity else { fail(folder); break }
+                    let returned = p.loadUnaligned(fromByteOffset: 4, as: attribute_set_t.self)
+                    guard returned.commonattr & attrs.commonattr == attrs.commonattr else { fail(folder); continue }
+                    let type = p.loadUnaligned(fromByteOffset: 36, as: UInt32.self)
+                    if type != 1 && type != 2 { continue }
+                    let ref = p.loadUnaligned(fromByteOffset: 24, as: attrreference_t.self)
+                    let start = 24 + Int(ref.attr_dataoffset)
+                    guard start >= 0, ref.attr_length > 1, start + Int(ref.attr_length) <= length else { fail(folder); continue }
+                    let bytes = UnsafeRawBufferPointer(start: p.advanced(by: start), count: Int(ref.attr_length)-1)
+                    if bytes[0] == 46 { continue }
+                    guard let name = String(bytes: bytes, encoding: .utf8) else { fail(folder); continue }
+                    let path = prefix + name
+                    if options.ignored.contains(path) { continue }
+                    if type == 2 { pending.append(path); continue }
+                    if mode == .apps { continue }
+                    guard length >= 76, returned.fileattr & attrs.fileattr != 0 else { fail(path); continue }
+                    let size = p.loadUnaligned(fromByteOffset: 68, as: Int64.self)
+                    if size < max(1, options.minimum) { continue }
+                    if !options.extensions.isEmpty && options.extensions.contains((name as NSString).pathExtension.lowercased()) { continue }
+                    let flags = p.loadUnaligned(fromByteOffset: 56, as: UInt32.self)
+                    if flags & UInt32(SF_DATALESS) != 0 { fail(path); continue }
+                    let id = Identity(device: p.loadUnaligned(fromByteOffset: 32, as: Int32.self),
+                                      inode: p.loadUnaligned(fromByteOffset: 60, as: UInt64.self))
+                    if seen.insert(id).inserted {
+                        files.append(Item(path: path, id: id, size: size, modified: p.loadUnaligned(fromByteOffset: 40, as: timespec.self)))
+                    }
+                }
+            }
+        }
+        report.count = files.count
+        if progress.isCancelled { return report }
+        switch mode {
+        case .exact: exact(files)
+        case .apps:
+            report.count = apps.values.reduce(0) { $0 + $1.count }
+            report.groups = apps.values.filter { $0.count > 1 }
+        case .images, .audio:
+            let media = Media.find(files, mode: mode, progress: progress)
+            report.groups = media.groups
+            report.errors += media.errors
+            report.count = media.count
+        case .name: report.groups = Dictionary(grouping: files, by: \.name).values.filter { $0.count > 1 }
+        case .size: report.groups = Dictionary(grouping: files, by: \.size).values.filter { $0.count > 1 }
+        case .fuzzy: report.groups = Dictionary(grouping: files, by: { Self.normalized($0.name) }).values.filter { $0.count > 1 }
+        }
+        return report
+    }
+
+    private static let suffix = try! NSRegularExpression(pattern: #"(?:[ _.-]+copy(?: \d+)?|\s*\(\d+\))+$"#)
+    static func normalized(_ name: String) -> String {
+        let folded = name.folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX")) as NSString
+        let stem = folded.deletingPathExtension
+        let base = suffix.stringByReplacingMatches(in: stem, range: NSRange(stem.startIndex..., in: stem), withTemplate: "")
+        let key = base.filter { $0.isLetter || $0.isNumber }
+        return key.isEmpty ? name : key + "." + folded.pathExtension
+    }
+
+    static func identical(_ a: Item, _ b: Item, progress: Progress? = nil) throws -> Bool {
+        guard a.size == b.size, a.id != b.id else { return false }
+        return try a.read { x in try b.read { y in
+            let chunk = Int(min(a.size, 512 * 1024))
+            let lhs = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 8)
+            let rhs = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 8)
+            defer { lhs.deallocate(); rhs.deallocate() }
+            var offset: Int64 = 0
+            while offset < a.size {
+                if progress?.isCancelled == true { return false }
+                let n = min(chunk, Int(a.size - offset))
+                guard pread(x, lhs, n, offset) == n, pread(y, rhs, n, offset) == n else { throw CocoaError(.fileReadUnknown) }
+                if memcmp(lhs, rhs, n) != 0 { return false }
+                offset += Int64(n)
+            }
+            return true
+        }}
+    }
+
+    private func exact(_ files: [Item]) {
+        let buckets = Dictionary(grouping: files, by: \.size).values.filter { $0.count > 1 }
+        let candidates = buckets.flatMap { $0 }
+        progress.totalUnitCount = Int64(candidates.count)
+        var samples = [Data: [Item]]()
+        let direct = candidates.count <= 24000 ? Int64(8192) : 256
+        let workers = min(8, max(1, candidates.count))
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            var local = [Data: [Item]]()
+            for i in stride(from: worker, to: candidates.count, by: workers) {
+                if self.progress.isCancelled { return }
+                let file = candidates[i]
+                do {
+                    let data = try file.read { fd -> Data in
+                        let count = file.size <= direct ? Int(file.size) : 64
+                        let positions = file.size <= direct ? [Int64(0)] : [0, file.size / 2, file.size - 64]
+                        var data = Data(count: count * positions.count)
+                        try data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                            for (i, pos) in positions.enumerated() {
+                                guard pread(fd, bytes.baseAddress!.advanced(by: count*i), count, pos) == count else { throw CocoaError(.fileReadUnknown) }
+                            }
+                        }
+                        return data
+                    }
+                    local[data, default: []].append(file)
+                } catch { self.fail(file.path + " — " + error.localizedDescription) }
+                if i % (workers * 128) < workers {
+                    self.lock.withLock { self.progress.completedUnitCount += Int64(min(128, (candidates.count - 1 - i) / workers + 1)) }
+                }
+            }
+            self.lock.withLock {
+                for (key, items) in local { samples[key, default: []].append(contentsOf: items) }
+            }
+        }
+        let collisions = samples.values.filter { $0.count > 1 }.flatMap { Dictionary(grouping: $0, by: \.size).values.filter { $0.count > 1 } }
+        DispatchQueue.concurrentPerform(iterations: collisions.count) { index in
+            let items = collisions[index]
+            if items[0].size <= direct {
+                self.lock.withLock { self.report.groups.append(items) }
+                return
+            }
+            var sets = [Data: [[Item]]]()
+            for file in items {
+                if self.progress.isCancelled { return }
+                do {
+                    // Bound comparisons when many files have identical samples.
+                    var key = Data()
+                    if items.count > 8 {
+                        key = try file.read { fd in
+                            var hash = SHA256()
+                            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                            while let data = try handle.read(upToCount: 524288), !data.isEmpty {
+                                if self.progress.isCancelled { throw CancellationError() }
+                                hash.update(data: data)
+                            }
+                            return Data(hash.finalize())
+                        }
+                    }
+                    if let i = try sets[key]?.firstIndex(where: { try Self.identical($0[0], file, progress: self.progress) }) {
+                        sets[key]![i].append(file)
+                    } else { sets[key, default: []].append([file]) }
+                } catch { self.fail(file.path + " — " + error.localizedDescription) }
+            }
+            self.lock.withLock { self.report.groups.append(contentsOf: sets.values.flatMap { $0.filter { $0.count > 1 } }) }
+        }
+    }
+}

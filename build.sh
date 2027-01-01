@@ -1,0 +1,14 @@
+#!/bin/zsh
+set -eu
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+app="$PWD/.build/Dupebot.app"
+if pgrep -f "^$app/Contents/MacOS/Dupebot" >/dev/null; then
+  echo "Close the running preview before rebuilding."
+  exit 1
+fi
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+xcrun swiftc -swift-version 5 -target arm64-apple-macosx13.0 -whole-module-optimization -O Sources/*.swift -o "$app/Contents/MacOS/Dupebot"
+cp Info.plist "$app/Contents/Info.plist"
+xcrun actool Dupebot.icon --compile "$app/Contents/Resources" --app-icon Dupebot --minimum-deployment-target 13.0 --platform macosx --target-device mac --output-partial-info-plist .build/Icon.plist
+codesign --force -s - "$app"
+codesign --verify --strict "$app"
