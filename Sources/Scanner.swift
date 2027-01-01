@@ -128,6 +128,8 @@ final class ScannerEngine {
                     guard start >= 0, ref.attr_length > 1, start + Int(ref.attr_length) <= length else { fail(folder); continue }
                     let bytes = UnsafeRawBufferPointer(start: p.advanced(by: start), count: Int(ref.attr_length)-1)
                     let flags = p.loadUnaligned(fromByteOffset: 56, as: UInt32.self)
+                    // Finder's own view settings. They don't make a folder's contents different.
+                    if bytes.elementsEqual(".DS_Store".utf8) { entryCount -= 1 }
                     if bytes[0] == 46 || flags & UInt32(UF_HIDDEN) != 0 { continue }
                     guard let name = String(bytes: bytes, encoding: .utf8) else { fail(folder); continue }
                     let path = prefix + name
@@ -273,7 +275,7 @@ final class ScannerEngine {
 }
 
 // Reuse exact file equivalence classes. Unmatched or skipped entries make the
-// entire containing tree ineligible, including hidden files, packages and links.
+// entire containing tree ineligible, including hidden files (except .DS_Store), packages and links.
 private struct FolderIndex {
     struct Part: Hashable {
         let name: String

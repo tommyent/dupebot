@@ -54,6 +54,7 @@ import AppKit
         try late(folder.appendingPathComponent("Late"))
         try markup(folder.appendingPathComponent("Markup"))
         try vector(folder.appendingPathComponent("Vector"))
+        try opened(folder.appendingPathComponent("Opened"))
         arrows()
         try twice(folder.appendingPathComponent("Twice"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
@@ -330,6 +331,16 @@ import AppKit
         Task { image = await ImageReader().load(file, side: 150); done = true }
         while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
         precondition(image != nil, "no preview for an SVG")
+    }
+
+    static func opened(_ folder: URL) throws {
+        // Finder leaves .DS_Store in folders it has shown. Any other hidden file still counts as a difference.
+        for name in ["A", "B"] { try put(folder.appendingPathComponent("\(name)/Fern.txt"), "moss") }
+        func folders() -> Int { ScannerEngine().run(roots: [folder.path], mode: .exact, options: Options(includeContainers: true)).folders.count }
+        try put(folder.appendingPathComponent("A/.DS_Store"), "view")
+        precondition(folders() == 1, "missed a copy of a folder opened in Finder")
+        try put(folder.appendingPathComponent("A/.secret"), "moss")
+        precondition(folders() == 0, "ignored a hidden file")
     }
 
     static func twice(_ folder: URL) throws {
