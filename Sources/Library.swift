@@ -154,7 +154,6 @@ struct Cluster: Identifiable {
                 do { completed.append(try Cleanup.move(file, keeping: keeper, exact: exact, folder: destination)) }
                 catch {
                     failures.append(file.path + " — " + error.localizedDescription + (destination == nil ? " Try Move to Folder on network drives." : " Choose a folder on the same volume."))
-                    break
                 }
             }
             self.finish(completed, failures: failures, undo: false)

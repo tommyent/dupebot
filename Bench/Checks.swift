@@ -1,7 +1,8 @@
 import Foundation
 
+// swiftc -swift-version 5 -parse-as-library Sources/{Scanner,Media,Cleanup,Library}.swift Bench/Checks.swift -o .build/checks && .build/checks
 @main struct Checks {
-    static func main() throws {
+    @MainActor static func main() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("Sample")
         let destination = folder.appendingPathComponent("Review")
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -40,6 +41,7 @@ import Foundation
         try hidden(folder.appendingPathComponent("Hidden"))
         try packages(folder.appendingPathComponent("Packages"))
         try external(folder.appendingPathComponent("External"))
+        try batch(folder.appendingPathComponent("Batch"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -109,5 +111,25 @@ import Foundation
             precondition(Cleanup.current(pair[1]))
             precondition(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("Fern.txt").path), "left a placeholder")
         }
+    }
+
+    @MainActor static func batch(_ folder: URL) throws {
+        // A copy with a hard link elsewhere is refused. The rest of the selection still moves.
+        let source = folder.appendingPathComponent("Source"), review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["Large 1", "Large 2"] { try put(source.appendingPathComponent(name), String(repeating: "moss", count: 99)) }
+        for name in ["Large 1", "Large 2"] {
+            try FileManager.default.linkItem(at: source.appendingPathComponent(name), to: folder.appendingPathComponent(name))
+        }
+        for i in 0..<3 { for j in 0..<2 { try put(source.appendingPathComponent("Small \(i) \(j)"), "mist \(i)") } }
+        let library = Library()
+        func wait() { while library.busy { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) } }
+        library.add([source]); library.scan(); wait()
+        library.select(library.groups, newest: false)
+        precondition(library.groups.count == 4 && library.selected.count == 4)
+        library.cleanup(to: review); wait()
+        precondition(library.moves.count == 3 && library.errors.count == 1, "one refused file stopped the rest")
+        library.restore(); wait()
+        precondition(library.moves.isEmpty && library.errors.isEmpty)
     }
 }
