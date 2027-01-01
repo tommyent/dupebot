@@ -1,4 +1,6 @@
 import AppKit
+import AVFAudio
+import ImageIO
 
 // DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swiftc -swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library Sources/{Scanner,Media,Cleanup,Library,Review,Preview}.swift Bench/Checks.swift -o .build/checks && .build/checks
 @main struct Checks {
@@ -60,6 +62,12 @@ import AppKit
         try ties(folder.appendingPathComponent("Ties"))
         try marks(folder.appendingPathComponent("Marks"))
         try twice(folder.appendingPathComponent("Twice"))
+        try relaunched(folder.appendingPathComponent("Relaunched"))
+        try torn(folder.appendingPathComponent("Torn"))
+        for kind in ["ExFAT", "MS-DOS FAT32"] { try camera(folder.appendingPathComponent("Camera \(kind)"), kind) }
+        try counted(folder.appendingPathComponent("Counted"))
+        try pictures(folder.appendingPathComponent("Pictures"))
+        try tracks(folder.appendingPathComponent("Tracks"))
         print("Move, restore, collision, changed keeper, overlapping roots and missing folder passed")
     }
 
@@ -471,5 +479,149 @@ import AppKit
                 precondition(count == (ignored == alias ? 1 : 2), "scanned \(ignored)")
             }
         }
+    }
+
+    @MainActor static func relaunched(_ folder: URL) throws {
+        // Two cleanups, then a new Library as after a quit. One cleanup comes back alone, into a folder that is gone by then.
+        let source = folder.appendingPathComponent("Source"), review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["A", "B"] { for file in ["Fern.txt", "Moss.csv"] { try put(source.appendingPathComponent("\(name)/\(file)"), file) } }
+        let journal = Journal(url: folder.appendingPathComponent("State/Moved.jsonl"))
+        var library = Library(journal: journal)
+        library.add([source]); library.scan(); settle(library)
+        for ext in ["csv", "txt"] {
+            library.setFilter(\.ext, ext)
+            library.select(library.page.visible, newest: false)
+            library.cleanup(to: review); settle(library)
+        }
+        precondition(library.moves.count == 2 && library.errors.isEmpty)
+        let sent = library.moves
+        for move in sent { try? FileManager.default.removeItem(at: move.file.url.deletingLastPathComponent()) }
+        library = Library(journal: journal)
+        precondition(library.moves.map(\.id) == sent.map(\.id) && Set(library.moves.map(\.date)).count == 2, "forgot moved files after a quit")
+        library.restore([library.moves[1]]); settle(library)
+        precondition(library.moves.map(\.id) == [sent[0].id] && library.errors.isEmpty && !library.hasScan(.exact))
+        let text = try String(contentsOf: sent[1].file.url, encoding: .utf8)
+        precondition(text == "Fern.txt" && library.status == "1 restored", library.status)
+        // Once the Trash is emptied a file can't come back, and isn't offered again.
+        try FileManager.default.removeItem(at: sent[0].destination)
+        library = Library(journal: journal)
+        for _ in 0..<100 where !library.moves.isEmpty { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(library.moves.isEmpty && journal.load().isEmpty, "offered a file that is gone")
+        // A drive that isn't connected is not the same as gone.
+        let away = Relocation(file: sent[0].file, destination: URL(fileURLWithPath: "/Volumes/Dupebot \(UUID())/Fern.txt"))
+        precondition(!Cleanup.gone(away), "forgot a file on a drive that isn't connected")
+    }
+
+    static func torn(_ folder: URL) throws {
+        // A line cut short by a crash costs that move only. A later file in the same place replaces the earlier one.
+        try put(folder.appendingPathComponent("Fern.txt"), "moss")
+        let journal = Journal(url: folder.appendingPathComponent("Moved.jsonl")), file = files(folder)[0]
+        func move(_ name: String) -> Relocation { Relocation(file: file, destination: folder.appendingPathComponent(name)) }
+        try journal.append(move("One"))
+        let handle = try FileHandle(forWritingTo: journal.url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("\n{\"from\":\"/Fe".utf8))
+        try journal.append(move("Two"))
+        try journal.append(move("One"))
+        precondition(journal.load().map(\.destination.lastPathComponent) == ["Two", "One"])
+        precondition(journal.load()[1].file.modified.tv_nsec == file.modified.tv_nsec, "lost part of the date")
+    }
+
+    static func camera(_ folder: URL, _ kind: String) throws {
+        // Trash works on these drives, but nothing there renames without the risk of replacing a file. Restore copies.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let image = folder.appendingPathComponent("disk.dmg").path, disk = folder.appendingPathComponent("disk")
+        try hdiutil(["create", "-size", "40m", "-fs", kind, "-volname", "DUPECAMERA", image])
+        try hdiutil(["attach", "-nobrowse", "-mountpoint", disk.path, image])
+        var attached = true
+        defer { if attached { try? hdiutil(["detach", disk.path]) } }
+        for name in ["A", "B"] { try put(disk.appendingPathComponent("\(name)/Fern.txt"), String(repeating: "moss", count: 400_000)) }
+        let pair = ScannerEngine().run(roots: [disk.path], mode: .exact).groups[0]
+        let moved = try Cleanup.move(pair[1], keeping: pair[0], exact: true, folder: nil)
+        precondition(!FileManager.default.fileExists(atPath: pair[1].path))
+        // Connected again, the drive has other device and file numbers.
+        try hdiutil(["detach", disk.path]); attached = false
+        try hdiutil(["attach", "-nobrowse", "-mountpoint", disk.path, image]); attached = true
+        try put(pair[1].url, "someone else's")
+        do { try Cleanup.restore(moved); fatalError("replaced a file on \(kind)") }
+        catch let error as POSIXError { precondition(error.code == .EEXIST, "\(error)") }
+        let other = try String(contentsOf: pair[1].url, encoding: .utf8)
+        precondition(other == "someone else's" && FileManager.default.fileExists(atPath: moved.destination.path))
+        try FileManager.default.removeItem(at: pair[1].url)
+        let copied = try Cleanup.restore(moved)
+        precondition(copied && FileManager.default.contentsEqual(atPath: pair[0].path, andPath: pair[1].path), "no true copy on \(kind)")
+        precondition(FileManager.default.contentsEqual(atPath: moved.destination.path, andPath: pair[1].path), "the moved file didn't stay on \(kind)")
+        var s = stat()
+        precondition(lstat(pair[1].path, &s) == 0 && s.st_mtimespec.tv_sec == pair[1].modified.tv_sec, "lost the date on \(kind)")
+    }
+
+    static func counted(_ folder: URL) throws {
+        // The bar ends full: two alike, two that differ late, and ten alike, which are hashed instead.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func make(_ name: String, _ size: Int, _ mark: UInt8 = 0) throws {
+            var data = Data(count: size)
+            data[size - 100] = mark
+            try data.write(to: folder.appendingPathComponent(name))
+        }
+        for i in 0..<2 { try make("same \(i)", 3 << 20); try make("late \(i)", 2 << 20, UInt8(i)) }
+        for i in 0..<10 { try make("many \(i)", 1 << 20) }
+        let progress = Progress(totalUnitCount: -1)
+        precondition(ScannerEngine(progress: progress).run(roots: [folder.path], mode: .exact).groups.count == 2)
+        precondition(progress.totalUnitCount == 15 << 20 && progress.completedUnitCount == progress.totalUnitCount,
+                     "ended at \(progress.completedUnitCount) of \(progress.totalUnitCount)")
+    }
+
+    static func sets(_ folder: URL, _ mode: Mode) -> Set<Set<String>> {
+        let report = ScannerEngine().run(roots: [folder.path], mode: mode)
+        precondition(report.errors.isEmpty, "\(report.errors)")
+        return Set(report.groups.map { Set($0.map(\.name)) })
+    }
+
+    static func pictures(_ folder: URL) throws {
+        // Pages that are mostly white, and one design in two colors, are different pictures. A small, rough JPEG of one is not.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func draw(_ name: String, _ side: Int, paper: CGColor, ink: CGColor, seed: Int) throws {
+            let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            context.scaleBy(x: Double(side) / 100, y: Double(side) / 100)
+            context.setFillColor(paper)
+            context.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+            context.setFillColor(ink)
+            for line in 0..<14 { context.fill(CGRect(x: 8, y: 7 * line + 2, width: (line * line * seed + 31 * seed) % 80, height: 3)) }
+            let type = name.hasSuffix("png") ? "public.png" : "public.jpeg"
+            let file = CGImageDestinationCreateWithURL(folder.appendingPathComponent(name) as CFURL, type as CFString, 1, nil)!
+            CGImageDestinationAddImage(file, context.makeImage()!, [kCGImageDestinationLossyCompressionQuality: 0.3] as CFDictionary)
+            precondition(CGImageDestinationFinalize(file))
+        }
+        let white = CGColor(red: 1, green: 1, blue: 1, alpha: 1), black = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        let red = CGColor(red: 0.8, green: 0.2, blue: 0.2, alpha: 1), blue = CGColor(red: 0.2, green: 0.2, blue: 0.8, alpha: 1)
+        for seed in 1...4 { try draw("page \(seed).png", 800, paper: white, ink: black, seed: seed) }
+        try draw("page 1 small.jpg", 240, paper: white, ink: black, seed: 1)
+        try draw("red.png", 800, paper: red, ink: white, seed: 9)
+        try draw("blue.png", 800, paper: blue, ink: white, seed: 9)
+        for name in ["blank 1.png", "blank 2.png"] { try draw(name, 300, paper: white, ink: white, seed: 1) }
+        let found = sets(folder, .images)
+        precondition(found == [["page 1.png", "page 1 small.jpg"]], "\(found)")
+    }
+
+    static func tracks(_ folder: URL) throws {
+        // Melodies of one length and volume are different recordings. Half the volume at another sample rate is not.
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        func play(_ name: String, rate: Double, volume: Float, seed: Int) throws {
+            let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
+            let file = try AVAudioFile(forWriting: folder.appendingPathComponent(name), settings: format.settings)
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(rate * 20))!
+            buffer.frameLength = buffer.frameCapacity
+            for i in 0..<Int(buffer.frameLength) {
+                let time = Double(i) / rate, step = Int(time * 2)
+                buffer.floatChannelData![0][i] = volume * Float(sin(2 * .pi * 220 * pow(2, Double((step * step * seed + 5 * seed) % 13) / 12) * time))
+            }
+            try file.write(from: buffer)
+        }
+        for seed in 1...4 { try play("tune \(seed).wav", rate: 44100, volume: 0.5, seed: seed) }
+        try play("tune 1 thin.wav", rate: 22050, volume: 0.25, seed: 1)
+        let found = sets(folder, .audio)
+        precondition(found == [["tune 1.wav", "tune 1 thin.wav"]], "\(found)")
     }
 }

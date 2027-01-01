@@ -30,8 +30,8 @@ extension Mode {
         case .name: "Matches the full filename, including case and extension."
         case .fuzzy: "Ignores case, accents, spacing, punctuation and copy suffixes."
         case .size: "Checks sizes without reading contents. Review each match."
-        case .images: "Compares layout and color in image thumbnails."
-        case .audio: "Compares duration and short samples across each track."
+        case .images: "Finds the same picture resized, saved again or slightly edited."
+        case .audio: "Finds the same recording in another format or quality."
         case .apps: "Finds apps sharing a bundle ID. Review in Finder."
         }
     }
@@ -95,6 +95,7 @@ struct ScanPage {
     var active: Identity?
     var positions = [Identity: Identity]()
     var status = ""
+    var scanned = false
     var errors = [Issue]()
     var search = ""
     var ext = ""
@@ -227,7 +228,7 @@ struct DeletionReview: Identifiable {
     }
     var canMove: Bool { !page.readOnly && mode != .apps }
     func hasScan(_ method: Mode) -> Bool {
-        method == mode ? !status.isEmpty : saved[method]?.status.isEmpty == false
+        method == mode ? page.scanned : saved[method]?.scanned == true
     }
     func setFilter<T>(_ key: WritableKeyPath<ScanPage, T>, _ value: T) {
         var next = page
@@ -237,7 +238,13 @@ struct DeletionReview: Identifiable {
     }
     @Published var scanner: Progress?
     @Published var moving = false
-    @Published var moves = [Relocation]()
+    @Published private(set) var moves: [Relocation]
+    private let journal: Journal?
+    init(journal: Journal? = nil) {
+        self.journal = journal
+        moves = journal?.load() ?? []
+        tidy()
+    }
     @Published private(set) var deletionReview: DeletionReview?
     @Published var monitoring = false
     @Published var ignored = UserDefaults.standard.stringArray(forKey: "ignored") ?? [] {
@@ -294,6 +301,7 @@ struct DeletionReview: Identifiable {
                 guard self.scanner === progress else { return }
                 self.scanner = nil
                 if progress.isCancelled { self.status = "Scan stopped"; return }
+                self.page.scanned = true
                 self.page.original = sorted
                 self.page.removed.removeAll()
                 self.page.selected.removeAll()
@@ -346,20 +354,34 @@ struct DeletionReview: Identifiable {
         guard pairs.count == page.marked.count, !pairs.isEmpty else { return }
         let exact = mode == .exact
         moving = true; monitoring = false
-        let jobs = pairs
+        let jobs = pairs, journal = journal, date = Date()
         DispatchQueue.global(qos: .userInitiated).async {
             var completed = [Relocation]()
             var failures = [Issue]()
             var refused = [TrashRefusal]()
             for (file, keeper) in jobs {
-                do { completed.append(try Cleanup.move(file, keeping: keeper, exact: exact, folder: destination)) }
-                catch let refusal as TrashRefusal { refused.append(refusal) }
+                do {
+                    var move = try Cleanup.move(file, keeping: keeper, exact: exact, folder: destination)
+                    move.date = date
+                    completed.append(move)
+                    do { try journal?.append(move) }
+                    catch { failures.append(Issue(file: move.destination, message: "Moved, but Restore will forget this file when Dupebot quits. " + error.localizedDescription)) }
+                } catch let refusal as TrashRefusal { refused.append(refusal) }
                 catch {
                     failures.append(Issue(file: file.url, message: error.localizedDescription))
                 }
             }
             if destination == nil && !completed.isEmpty { playSound("move to trash") }
-            self.finish(completed, failures: failures, undo: false, refused: refused)
+            let moved = completed, problems = failures, left = refused
+            DispatchQueue.main.async {
+                self.moving = false
+                self.selected.subtract(self.page.marked.map(\.id))
+                self.updatePages(Set(moved.map { $0.file.id }), restoring: false)
+                self.moves = Journal.latest(self.moves + moved)
+                self.errors = problems
+                self.status = "\(moved.count) moved   ·   \(self.page.visible.count) sets in view"
+                if !left.isEmpty { self.deletionReview = DeletionReview(files: left, trashed: moved.count) }
+            }
         }
     }
 
@@ -393,52 +415,69 @@ struct DeletionReview: Identifiable {
             }
         }
     }
-    func restore() {
-        guard !busy else { return }
+    func restore(_ entries: [Relocation]? = nil) {
+        let entries = entries ?? moves
+        guard !busy, !entries.isEmpty else { return }
         moving = true; monitoring = false
-        let history = moves
         DispatchQueue.global(qos: .userInitiated).async {
-            var failed = [Relocation]()
-            var errors = [Issue]()
-            for entry in history.reversed() {
-                do { try Cleanup.restore(entry) }
-                catch { failed.append(entry); errors.append(Issue(file: entry.destination, message: error.localizedDescription)) }
+            var back = [Relocation](), lost = Set<String>(), failures = [Issue](), copies = 0
+            for entry in entries.reversed() {
+                do {
+                    if try Cleanup.restore(entry) { copies += 1 }
+                    back.append(entry)
+                } catch {
+                    if Cleanup.gone(entry) { lost.insert(entry.id) }
+                    failures.append(Issue(file: lost.contains(entry.id) ? entry.file.url : entry.destination, message: error.localizedDescription))
+                }
             }
-            self.finish(failed, failures: errors, undo: true)
+            let restored = back, problems = failures, copied = copies, done = lost.union(back.map(\.id))
+            DispatchQueue.main.async {
+                self.moving = false
+                self.errors = problems
+                self.forget(done)
+                // A copy is a new file, which the results on screen don't know.
+                let stale = self.updatePages(Set(restored.map { $0.file.id }), restoring: true) || copied > 0 && self.page.scanned
+                self.status = ["\(restored.count) restored", copied > 0 ? "\(copied) also left where they were moved" : "",
+                               stale ? "Scan again to refresh" : self.page.scanned ? "\(self.page.visible.count) sets in view" : ""]
+                    .filter { !$0.isEmpty }.joined(separator: "   ·   ")
+            }
         }
     }
+
+    private func forget(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        moves.removeAll { ids.contains($0.id) }
+        do { try journal?.replace(moves) } catch { errors.append(Issue(file: nil, message: error.localizedDescription)) }
+    }
+
+    // Drops files that can't come back, such as after emptying the Trash. A sleeping drive can take a while to answer.
+    func tidy() {
+        let list = moves
+        guard !list.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let lost = Set(list.filter(Cleanup.gone).map(\.id))
+            DispatchQueue.main.async {
+                // A file moved in the meantime can have taken the place of one that was gone.
+                if !self.busy { self.forget(Set(self.moves.filter { lost.contains($0.id) && Cleanup.gone($0) }.map(\.id))) }
+            }
+        }
+    }
+
     // True when the open page was scanned after the move: it never saw the restored files, so it can't show them.
     @discardableResult private func updatePages(_ ids: Set<Identity>, restoring: Bool) -> Bool {
         guard !ids.isEmpty else { return false }
         func update(_ state: inout ScanPage) -> Bool {
-            let stale = restoring && !ids.isSubset(of: state.removed)
+            let stale = restoring && state.scanned && !ids.isSubset(of: state.removed)
             if restoring { state.removed.subtract(ids) }
             else { state.removed.formUnion(ids) }
             state.rebuild()
             return stale
         }
         let stale = update(&page)
-        for key in Array(saved.keys) where saved[key]?.status.isEmpty == false {
+        for key in Array(saved.keys) where saved[key]?.scanned == true {
             let stale = update(&saved[key]!)
             saved[key]?.status = stale ? "Scan again to refresh" : "Updated after cleanup"
         }
         return stale
-    }
-
-    nonisolated private func finish(_ records: [Relocation], failures: [Issue], undo: Bool, refused: [TrashRefusal] = []) {
-        DispatchQueue.main.async {
-            self.moving = false
-            let ids = Set(records.map { $0.file.id })
-            let changes = undo ? Set(self.moves.map { $0.file.id }).subtracting(ids) : ids
-            if !undo { self.selected.subtract(self.page.marked.map(\.id)) }
-            let stale = self.updatePages(changes, restoring: undo)
-            let count = undo ? self.moves.count - records.count : records.count
-            self.moves = undo ? records : self.moves + records
-            self.errors = failures
-            self.status = "\(count) \(undo ? "restored" : "moved")   ·   \(stale ? "Scan again to refresh" : "\(self.page.visible.count) sets in view")"
-            if !refused.isEmpty {
-                self.deletionReview = DeletionReview(files: refused, trashed: count)
-            }
-        }
     }
 }

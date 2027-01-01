@@ -1,8 +1,71 @@
 import Foundation
 
-struct Relocation {
+struct Relocation: Identifiable, Codable {
     let file: Item
     let destination: URL
+    var date = Date()
+    var id: String { destination.path }
+
+    init(file: Item, destination: URL) { self.file = file; self.destination = destination }
+
+    private enum Key: String, CodingKey { case from, to, date, size, seconds, nanoseconds, device, inode }
+    init(from decoder: Decoder) throws {
+        let box = try decoder.container(keyedBy: Key.self)
+        file = Item(path: try box.decode(String.self, forKey: .from),
+                    id: Identity(device: try box.decode(Int32.self, forKey: .device), inode: try box.decode(UInt64.self, forKey: .inode)),
+                    size: try box.decode(Int64.self, forKey: .size),
+                    modified: timespec(tv_sec: try box.decode(Int.self, forKey: .seconds), tv_nsec: try box.decode(Int.self, forKey: .nanoseconds)))
+        destination = URL(fileURLWithPath: try box.decode(String.self, forKey: .to), isDirectory: false)
+        date = try box.decode(Date.self, forKey: .date)
+    }
+    func encode(to encoder: Encoder) throws {
+        var box = encoder.container(keyedBy: Key.self)
+        try box.encode(file.path, forKey: .from)
+        try box.encode(destination.path, forKey: .to)
+        try box.encode(date, forKey: .date)
+        try box.encode(file.size, forKey: .size)
+        try box.encode(file.modified.tv_sec, forKey: .seconds)
+        try box.encode(file.modified.tv_nsec, forKey: .nanoseconds)
+        try box.encode(file.id.device, forKey: .device)
+        try box.encode(file.id.inode, forKey: .inode)
+    }
+}
+
+// Remembers moved files between launches. Each move adds a line as it happens, so quitting halfway loses nothing before it.
+struct Journal {
+    let url: URL
+
+    static var standard: Journal? {
+        guard let id = Bundle.main.bundleIdentifier,
+              let support = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        else { return nil }
+        return Journal(url: support.appendingPathComponent(id).appendingPathComponent("Moved files.jsonl"))
+    }
+
+    func load() -> [Relocation] {
+        guard let data = try? Data(contentsOf: url) else { return [] }
+        let decoder = JSONDecoder()
+        return Self.latest(data.split(separator: 10).compactMap { try? decoder.decode(Relocation.self, from: $0) })
+    }
+
+    // Two moves can share a place in the Trash once it was emptied. Only the later file can still be there.
+    static func latest(_ moves: [Relocation]) -> [Relocation] {
+        var seen = Set<String>()
+        return moves.reversed().filter { seen.insert($0.id).inserted }.reversed()
+    }
+
+    func append(_ move: Relocation) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(url.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // The line break comes first, so a line that was cut short doesn't spoil the next one.
+        try FileHandle(fileDescriptor: fd, closeOnDealloc: true).write(contentsOf: Data([10]) + JSONEncoder().encode(move))
+    }
+
+    func replace(_ moves: [Relocation]) throws {
+        let encoder = JSONEncoder()
+        try moves.reduce(into: Data()) { $0 += Data([10]) + (try encoder.encode($1)) }.write(to: url, options: .atomic)
+    }
 }
 
 struct TrashRefusal: Error, Identifiable {
@@ -114,19 +177,71 @@ enum Cleanup {
         }
     }
 
-    static func restore(_ move: Relocation) throws {
+    // Puts a file back where it was. Returns true when that took a copy, and the moved file stays where it is as well.
+    @discardableResult static func restore(_ move: Relocation) throws -> Bool {
         var s = stat()
-        guard lstat(move.destination.path, &s) == 0, move.file.matches(s) else { throw CocoaError(.fileReadUnknown) }
-        try relocate(move.destination.path, move.file.path)
+        guard lstat(move.destination.path, &s) == 0 else {
+            throw errno == ENOENT ? failure(.ENOENT, "This file is no longer where Dupebot moved it.") : failure()
+        }
+        // Size and date, not the file number: a drive that was connected again can have other numbers.
+        guard s.st_mode & S_IFMT == S_IFREG, s.st_size == move.file.size, s.st_mtimespec.tv_sec == move.file.modified.tv_sec,
+              s.st_mtimespec.tv_nsec == move.file.modified.tv_nsec else {
+            throw failure(.ESTALE, "This file changed after Dupebot moved it, so it was left alone.")
+        }
+        try FileManager.default.createDirectory(at: move.file.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do {
+            try relocate(move.destination.path, move.file.path)
+            return false
+        } catch let error as POSIXError where error.code == .ENOTSUP {
+            try copy(move.destination.path, to: move.file.path)
+            return true
+        }
     }
+
+    // True once a moved file can't come back: it is gone, and not just on a drive that isn't connected.
+    static func gone(_ move: Relocation) -> Bool {
+        var s = stat()
+        guard lstat(move.destination.path, &s) != 0, errno == ENOENT else { return false }
+        let parts = move.destination.pathComponents
+        return parts.count < 3 || parts[1] != "Volumes" || lstat("/Volumes/" + parts[2], &s) == 0
+    }
+
+    private static func failure(_ code: POSIXErrorCode? = nil, _ message: String? = nil) -> POSIXError {
+        POSIXError(code ?? POSIXErrorCode(rawValue: errno) ?? .EIO, userInfo: message.map { [NSLocalizedDescriptionKey: $0] } ?? [:])
+    }
+    private static let taken = "Another file with this name is already there. Nothing was replaced."
 
     private static func relocate(_ from: String, _ to: String) throws {
         // Same-volume rename only. Never overwrite or fall back to copy-and-delete.
         guard renamex_np(from, to, UInt32(RENAME_EXCL)) == 0 else {
-            if errno == EXDEV {
-                throw POSIXError(.EXDEV, userInfo: [NSLocalizedDescriptionKey: "Choose a folder on the same volume."])
+            switch errno {
+            case EXDEV: throw failure(.EXDEV, "Choose a folder on the same volume.")
+            case EEXIST: throw failure(.EEXIST, taken)
+            case ENOTSUP: throw failure(.ENOTSUP, "This drive can’t move a file without the risk of replacing another one, so it was left in place.")
+            default: throw failure()
             }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+    }
+
+    // ExFAT, FAT and some shares have no rename that refuses to overwrite. Write to a new file instead and compare it.
+    // The only thing this ever removes is that new file, when it isn't a true copy.
+    private static func copy(_ from: String, to: String) throws {
+        let source = open(from, O_RDONLY | O_NOFOLLOW)
+        guard source >= 0 else { throw failure() }
+        defer { close(source) }
+        let target = open(to, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard target >= 0 else { throw errno == EEXIST ? failure(.EEXIST, taken) : failure() }
+        defer { close(target) }
+        var s = stat(), mine = stat(), there = stat()
+        do {
+            guard fstat(source, &s) == 0, fcopyfile(source, target, nil, copyfile_flags_t(COPYFILE_DATA)) == 0, fsync(target) == 0,
+                  fstat(target, &mine) == 0, mine.st_size == s.st_size else { throw failure() }
+            guard try ScannerEngine.identical(source, target, size: s.st_size) else { throw CocoaError(.fileWriteUnknown) }
+        } catch {
+            if fstat(target, &mine) == 0, lstat(to, &there) == 0, mine.st_ino == there.st_ino, mine.st_dev == there.st_dev { unlink(to) }
+            throw error
+        }
+        // Dates and tags, as far as the drive keeps them.
+        fcopyfile(source, target, nil, copyfile_flags_t(COPYFILE_METADATA))
     }
 }

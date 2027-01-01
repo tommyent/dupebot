@@ -3,7 +3,11 @@ import Combine
 import QuickLook
 
 @main struct Dupebot: App {
-    @StateObject private var library = Library()
+    @StateObject private var library: Library = {
+        let library = Library(journal: .standard)
+        library.roots = UserDefaults.standard.stringArray(forKey: "roots") ?? []
+        return library
+    }()
     var body: some Scene {
         Window(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Dupebot", id: "main") {
             FinderView().environmentObject(library)
@@ -39,6 +43,7 @@ struct FinderView: View {
     @State private var destination: URL?
     @State private var confirm = false
     @State private var problems = false
+    @State private var restoring = false
     @State private var targeted = false
     @State private var warning = ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
     @AppStorage("warnOlder") private var warnOlder = true
@@ -62,15 +67,18 @@ struct FinderView: View {
                 }.padding(.horizontal, 20).padding(.vertical, 12)
                 Divider()
                 if model.scanner != nil && model.groups.isEmpty {
-                    VStack(spacing: 15) {
-                        ProgressView()
-                        Text(model.scanner?.isCancelled == true ? "Waiting for current read to stop…" : "Scanning folders…")
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if let scanner = model.scanner { ScanStatus(progress: scanner).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 } else if model.groups.isEmpty {
                     empty
                 } else {
                     results.id(model.mode).disabled(model.busy)
-                        .overlay { if model.moving || model.scanner != nil { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
+                        .overlay {
+                            if model.busy && model.deletionReview == nil {
+                                Group {
+                                    if let scanner = model.scanner { ScanStatus(progress: scanner) } else { ProgressView() }
+                                }.padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                            }
+                        }
                 }
                 Divider()
                 footer
@@ -85,11 +93,13 @@ struct FinderView: View {
         } isTargeted: { targeted = $0 }
         .quickLookPreview(preview, in: model.page.current?.row.items.map(\.url) ?? [])
         .onReceive(timer) { _ in
-            if model.monitoring && model.selected.isEmpty && !options && !confirm && !problems && !looking { model.scan(automatic: true) }
+            if model.monitoring && model.selected.isEmpty && !options && !confirm && !problems && !restoring && !looking { model.scan(automatic: true) }
         }
         .onChange(of: model.mode) { _ in looking = false; editing = nil }
+        .onChange(of: model.roots) { UserDefaults.standard.set($0, forKey: "roots") }
         .onChange(of: model.page.visible.isEmpty) { if $0 { looking = false } }
         .sheet(isPresented: $options) { SettingsView() }
+        .sheet(isPresented: $restoring) { RestoreSheet() }
         .sheet(item: Binding(get: { model.deletionReview }, set: { value in
             if value == nil, let active = model.deletionReview { model.resolve(active, delete: false) }
         })) { review in
@@ -113,12 +123,12 @@ struct FinderView: View {
         .alert("Unsupported macOS version", isPresented: Binding(get: { warning && warnOlder }, set: { warning = $0 })) {
             Button("Continue") { warning = false }
             Button("Don’t show again") { warnOlder = false }
-        } message: { Text("This preview was built on macOS 27. Some features may be unavailable.") }
+        } message: { Text("Dupebot is made for macOS 27. Some features may be unavailable here.") }
         .alert("Move \(model.page.marked.count == 1 ? "1 file" : "\(model.page.marked.count) files") to \(destination == nil ? "the Trash" : "this folder")?", isPresented: $confirm) {
             Button("Cancel", role: .cancel) {}
             Button(destination == nil ? "Move to Trash" : "Move", role: .destructive) { model.cleanup(to: destination) }
         } message: {
-            Text((destination.map { $0.path + "\n\n" } ?? "") + (model.mode == .exact ? "Each marked file will be compared with a kept copy again." : "These files may have different contents. Only move files you have reviewed.") + (model.selected.count > model.page.marked.count ? "\n\nMarked files hidden by filters stay where they are." : ""))
+            Text((destination.map { $0.path + "\n\n" } ?? "") + (model.mode == .exact ? "Each marked file will be compared with a kept copy again. Restore Files puts moved files back." : "These files may have different contents. Only move files you have reviewed.") + (model.selected.count > model.page.marked.count ? "\n\nMarked files hidden by filters stay where they are." : ""))
         }
     }
 
@@ -268,9 +278,75 @@ struct FinderView: View {
                 Button(model.errors.count == 1 ? "1 issue" : "\(model.errors.count) issues") { problems = true }.foregroundStyle(.orange)
             }
             if !model.moves.isEmpty {
-                Button(model.moves.count == 1 ? "Restore 1 moved file" : "Restore \(model.moves.count) moved files") { model.restore() }.disabled(model.busy)
+                Button("Restore Files…") { model.tidy(); looking = false; restoring = true }.disabled(model.busy)
+                    .help("Put files back that Dupebot moved, also from before it was last quit")
             }
         }.padding(.horizontal, 16).frame(height: 42)
+    }
+}
+
+// What a scan is doing. Reads the counts a few times a second, because they change thousands of times.
+struct ScanStatus: View {
+    let progress: Progress
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+            let total = progress.totalUnitCount, done = progress.completedUnitCount
+            VStack(spacing: 12) {
+                if total > 0 { ProgressView(value: min(1, Double(done) / Double(total))).frame(width: 220) } else { ProgressView() }
+                Text(progress.isCancelled ? "Waiting for the current read to stop…"
+                     : total > 0 ? progress.localizedDescription : done > 0 ? "\(done.formatted()) files found" : "Looking through folders")
+                    .monospacedDigit()
+            }
+        }
+    }
+}
+
+struct RestoreSheet: View {
+    @EnvironmentObject private var model: Library
+    @Environment(\.dismiss) private var dismiss
+    private var cleanups: [(date: Date, files: [Relocation])] {
+        Dictionary(grouping: model.moves, by: \.date).map { ($0.key, $0.value) }.sorted { $0.date > $1.date }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Restore files").font(.title2.bold())
+            Text("Puts files back where they were. If another file has taken the name, both stay as they are.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            List {
+                ForEach(cleanups, id: \.date) { cleanup in
+                    Section {
+                        ForEach(cleanup.files) { move in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: move.file.name).lineLimit(1).truncationMode(.middle)
+                                    Text(verbatim: (move.file.path as NSString).deletingLastPathComponent)
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                }.help(move.file.path)
+                                Spacer()
+                                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([move.destination]) }
+                                Button("Restore") { model.restore([move]) }
+                            }.controlSize(.small).padding(.vertical, 2)
+                        }
+                    } header: {
+                        HStack {
+                            Text(cleanup.date.formatted(date: .abbreviated, time: .shortened) + "   ·   \(cleanup.files.count == 1 ? "1 file" : "\(cleanup.files.count) files")   ·   \(bytes(cleanup.files.reduce(0) { $0 &+ $1.file.size }))")
+                            Spacer()
+                            if cleanup.files.count > 1 { Button("Restore All \(cleanup.files.count)") { model.restore(cleanup.files) }.controlSize(.small) }
+                        }.padding(.vertical, 3)
+                    }
+                }
+            }.disabled(model.busy).overlay { if model.moving { ProgressView() } }
+            if let issue = model.errors.last {
+                Text(verbatim: issue.message).font(.callout).foregroundStyle(.orange).lineLimit(2)
+            }
+            HStack {
+                Text(model.status).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(20).frame(width: 590, height: 460)
+            .onChange(of: model.moves.isEmpty) { if $0 { dismiss() } }
     }
 }
 

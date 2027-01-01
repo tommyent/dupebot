@@ -59,6 +59,15 @@ func pathKey(_ path: String) -> String {
 }
 func isPath(_ key: String, within folder: String) -> Bool { key == folder || key.hasPrefix(folder == "/" ? "/" : folder + "/") }
 
+extension Progress {
+    // While a scan looks through folders the total is unknown, and the completed count is the number of files found.
+    func begin(_ stage: String, total: Int64) {
+        completedUnitCount = 0
+        totalUnitCount = total
+        localizedDescription = stage
+    }
+}
+
 final class ScannerEngine {
     private var report = Report()
     private let lock = NSLock()
@@ -148,6 +157,7 @@ final class ScannerEngine {
                     }
                 }
             }
+            progress.completedUnitCount = Int64(files.count)
             if containers && entryCount >= 0 {
                 tree.directories.append((Item(path: folder, id: directoryID, size: 0, modified: dir.st_mtimespec), entryCount))
             }
@@ -185,29 +195,32 @@ final class ScannerEngine {
         return key.isEmpty ? name : key + "." + folded.pathExtension
     }
 
-    static func identical(_ a: Item, _ b: Item, progress: Progress? = nil) throws -> Bool {
+    // `tick` hears how many bytes were compared and returns false to stop.
+    static func identical(_ a: Item, _ b: Item, tick: (Int64) -> Bool = { _ in true }) throws -> Bool {
         guard a.size == b.size, a.id != b.id else { return false }
-        return try a.read { x in try b.read { y in
-            let chunk = Int(min(a.size, 512 * 1024))
-            let lhs = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 8)
-            let rhs = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 8)
-            defer { lhs.deallocate(); rhs.deallocate() }
-            var offset: Int64 = 0
-            while offset < a.size {
-                if progress?.isCancelled == true { return false }
-                let n = min(chunk, Int(a.size - offset))
-                guard pread(x, lhs, n, offset) == n, pread(y, rhs, n, offset) == n else { throw CocoaError(.fileReadUnknown) }
-                if memcmp(lhs, rhs, n) != 0 { return false }
-                offset += Int64(n)
-            }
-            return true
-        }}
+        return try a.read { x in try b.read { y in try identical(x, y, size: a.size, tick: tick) } }
+    }
+
+    static func identical(_ x: Int32, _ y: Int32, size: Int64, tick: (Int64) -> Bool = { _ in true }) throws -> Bool {
+        let chunk = Int(min(size, 512 * 1024))
+        let lhs = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 8)
+        let rhs = UnsafeMutableRawPointer.allocate(byteCount: chunk, alignment: 8)
+        defer { lhs.deallocate(); rhs.deallocate() }
+        var offset: Int64 = 0
+        while offset < size {
+            let n = min(chunk, Int(size - offset))
+            guard pread(x, lhs, n, offset) == n, pread(y, rhs, n, offset) == n else { throw CocoaError(.fileReadUnknown) }
+            if memcmp(lhs, rhs, n) != 0 { return false }
+            offset += Int64(n)
+            if !tick(Int64(n)) { return false }
+        }
+        return true
     }
 
     private func exact(_ files: [Item]) {
         let buckets = Dictionary(grouping: files, by: \.size).values.filter { $0.count > 1 }
         let candidates = buckets.flatMap { $0 }
-        progress.totalUnitCount = Int64(candidates.count)
+        progress.begin("Comparing samples", total: Int64(candidates.count))
         var samples = [Data: [Item]]()
         let direct = Int64(8192)
         let workers = min(8, max(1, candidates.count))
@@ -240,6 +253,10 @@ final class ScannerEngine {
             }
         }
         let collisions = samples.values.filter { $0.count > 1 }.flatMap { Dictionary(grouping: $0, by: \.size).values.filter { $0.count > 1 } }
+        // What is left is counted in bytes: on a network drive a few large files take the most time.
+        let bytes = collisions.reduce(Int64(0)) { $0 + ($1[0].size <= direct ? 0 : $1[0].size * Int64($1.count > 8 ? $1.count : $1.count - 1)) }
+        if bytes > 0 { progress.begin("Comparing matches in full", total: bytes) }
+        func advance(_ n: Int64) { lock.withLock { progress.completedUnitCount += n } }
         DispatchQueue.concurrentPerform(iterations: collisions.count) { index in
             let items = collisions[index]
             if items[0].size <= direct {
@@ -253,7 +270,7 @@ final class ScannerEngine {
                 DispatchQueue.concurrentPerform(iterations: items.count) { i in
                     if self.progress.isCancelled { return }
                     do {
-                        let key = try self.digest(items[i])
+                        let key = try self.digest(items[i], read: advance)
                         lock.withLock { sets[key, default: []].append(items[i]) }
                     } catch { self.fail(items[i].path + " — " + error.localizedDescription) }
                 }
@@ -263,17 +280,24 @@ final class ScannerEngine {
             var sets = [[Item]]()
             for file in items {
                 if self.progress.isCancelled { return }
+                var left = sets.isEmpty ? 0 : file.size
+                let tick = { (n: Int64) -> Bool in
+                    advance(min(n, left))
+                    left -= min(n, left)
+                    return !self.progress.isCancelled
+                }
                 do {
-                    if let i = try sets.firstIndex(where: { try Self.identical($0[0], file, progress: self.progress) }) {
+                    if let i = try sets.firstIndex(where: { try Self.identical($0[0], file, tick: tick) }) {
                         sets[i].append(file)
                     } else { sets.append([file]) }
                 } catch { self.fail(file.path + " — " + error.localizedDescription) }
+                advance(left)
             }
             self.lock.withLock { self.report.groups.append(contentsOf: sets.filter { $0.count > 1 }) }
         }
     }
 
-    private func digest(_ file: Item) throws -> Data {
+    private func digest(_ file: Item, read: (Int64) -> Void) throws -> Data {
         try file.read { fd in
             var hash = SHA256()
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
@@ -281,6 +305,7 @@ final class ScannerEngine {
                 if self.progress.isCancelled { throw CancellationError() }
                 guard let data = try handle.read(upToCount: 524288), !data.isEmpty else { return false }
                 hash.update(data: data)
+                read(Int64(data.count))
                 return true
             }) {}
             return Data(hash.finalize())
