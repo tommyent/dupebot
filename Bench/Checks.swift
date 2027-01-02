@@ -68,6 +68,7 @@ import ImageIO
         try torn(folder.appendingPathComponent("Torn"))
         for kind in ["ExFAT", "MS-DOS FAT32"] { try camera(folder.appendingPathComponent("Camera \(kind)"), kind) }
         try counted(folder.appendingPathComponent("Counted"))
+        try promises(folder.appendingPathComponent("Promises"))
         try aside(folder.appendingPathComponent("Aside"))
         try added(folder.appendingPathComponent("Added"))
         try watched(folder.appendingPathComponent("Watched"))
@@ -730,6 +731,37 @@ import ImageIO
             guard case let .table(rows) = PreviewContent.read(file) else { fatalError("no table for \(file.name)") }
             precondition(rows == (file.name == "Inch.tsv" ? [["part", "size"], ["pipe", "5\""], ["bolt", "2"]] : [["name", "amount"], ["Fern", "1,50"]]), "\(rows)")
         }
+    }
+
+    @MainActor static func promises(_ folder: URL) throws {
+        // Two hard links are one file. Empty files, small files and skipped extensions stay out of a scan.
+        let source = folder.appendingPathComponent("Source"), review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["Keep/a", "b", "c"] { try put(source.appendingPathComponent(name), "moss") }
+        for name in ["d.log", "e.log"] { try put(source.appendingPathComponent(name), String(repeating: "mist", count: 99)) }
+        for name in ["empty 1", "empty 2"] { try put(source.appendingPathComponent(name), "") }
+        try FileManager.default.linkItem(at: source.appendingPathComponent("d.log"), to: source.appendingPathComponent("link.log"))
+        func sizes(_ options: Options) -> [Int] { ScannerEngine().run(roots: [source.path], mode: .exact, options: options).groups.map(\.count).sorted() }
+        precondition(sizes(Options()) == [2, 3] && sizes(Options(minimum: 0)) == [2, 3], "listed a hard link or an empty file")
+        precondition(sizes(Options(minimum: 99)) == [2] && sizes(Options(extensions: ["log"])) == [3], "forgot a scan option")
+        // A stopped scan shows nothing. "Keep Only This Copy" never marks a file in a folder that is always kept.
+        let library = Library(), saved = library.protected
+        defer { library.protected = saved }
+        library.add([source]); library.scan(); library.scanner?.cancel(); settle(library)
+        precondition(library.groups.isEmpty && !library.hasScan(.exact), "showed part of a stopped scan")
+        library.scan(); settle(library)
+        library.protected = [source.appendingPathComponent("Keep").path]
+        let row = library.page.visible.first { $0.items.count == 3 }!
+        library.keep(row.items.first { $0.name == "b" }!, in: row)
+        precondition(row.items.filter { library.selected.contains($0.id) }.map(\.name) == ["c"], "marked a file that is always kept")
+        // A moved file that changed, or is gone, isn't put back.
+        library.cleanup(to: review); settle(library)
+        try Data("stranger".utf8).write(to: library.moves[0].destination)
+        library.restore(); settle(library)
+        precondition(library.moves.count == 1 && library.errors.count == 1, "put back a file that changed")
+        try FileManager.default.removeItem(at: library.moves[0].destination)
+        library.restore(); settle(library)
+        precondition(library.moves.isEmpty && library.errors.count == 1, "kept offering a file that is gone")
     }
 
     static func counted(_ folder: URL) throws {
