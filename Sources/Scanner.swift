@@ -51,7 +51,7 @@ struct Options {
     var ignored: Set<String> = []
     var extensions: Set<String> = []
     // What Dupebot itself moved to a folder, by path key. That is no spare copy, and no reason to remove the one that stayed.
-    var aside: [String: Item] = [:]
+    var aside: [String: [Item]] = [:]
 }
 
 // One folder can be written as /private/tmp or /tmp, and in any case on most disks. Compares text only: no disk access.
@@ -171,7 +171,8 @@ final class ScannerEngine {
                     if size < max(1, options.minimum) { continue }
                     if !options.extensions.isEmpty && options.extensions.contains((name as NSString).pathExtension.lowercased()) { continue }
                     let modified = p.loadUnaligned(fromByteOffset: 40, as: timespec.self)
-                    if !options.aside.isEmpty, let file = options.aside[pathKey(path)], file.size == size, file.modified.tv_sec == modified.tv_sec { continue }
+                    if !options.aside.isEmpty, let moved = options.aside[pathKey(path)],
+                       moved.contains(where: { $0.size == size && $0.modified.tv_sec == modified.tv_sec && $0.modified.tv_nsec == modified.tv_nsec }) { continue }
                     if flags & UInt32(SF_DATALESS) != 0 { online += 1; continue }
                     let id = Identity(device: p.loadUnaligned(fromByteOffset: 32, as: Int32.self),
                                       inode: p.loadUnaligned(fromByteOffset: 60, as: UInt64.self))

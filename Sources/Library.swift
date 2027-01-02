@@ -327,11 +327,16 @@ struct DeletionReview: Identifiable {
         let locations = roots, method = mode
         let excluded = extensions.lowercased().split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace })
             .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "*.")) }
-        let opts = Options(includeContainers: true, minimum: Int64(min(1_000_000_000, max(0, minimum))) * 1024, ignored: Set(ignored), extensions: Set(excluded),
-                           aside: Dictionary(moves.map { (pathKey($0.destination.path), $0.file) }, uniquingKeysWith: { $1 }))
+        let options = Options(includeContainers: true, minimum: Int64(min(1_000_000_000, max(0, minimum))) * 1024, ignored: Set(ignored), extensions: Set(excluded))
+        let moves = moves, journal = journal
         let previous = automatic ? Set(groups.flatMap { $0.items.map(\.id) }) : []
         DispatchQueue.global(qos: .userInitiated).async {
             let start = Date()
+            // Include moves by another open copy of Dupebot and any we couldn't save.
+            var opts = options
+            for move in Journal.latest(moves + (journal?.load() ?? [])) {
+                opts.aside[pathKey(move.destination.path), default: []].append(move.file)
+            }
             let result = ScannerEngine(progress: progress).run(roots: locations, mode: method, options: opts)
             var rows = result.groups.map { Cluster($0, kind: method == .apps ? .app : nil) }
             rows += result.folders.map { Cluster($0, kind: .folder) }

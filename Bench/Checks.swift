@@ -745,6 +745,8 @@ import IOKit.pwr_mgt
             library.select(library.page.visible, newest: false)
             library.cleanup(to: review); settle(library)
         }
+        libraries[1].add([folder]); libraries[1].scan(); settle(libraries[1])
+        precondition(libraries[1].groups.isEmpty, "offered a copy the other Dupebot set aside")
         libraries[1].restore(); settle(libraries[1])
         precondition(libraries[0].moves.count == 1 && journal.load().map(\.id) == libraries[0].moves.map(\.id), "forgot what another Dupebot moved")
     }
