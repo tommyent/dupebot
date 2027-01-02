@@ -67,6 +67,7 @@ import IOKit.pwr_mgt
         try twice(folder.appendingPathComponent("Twice"))
         try relaunched(folder.appendingPathComponent("Relaunched"))
         try torn(folder.appendingPathComponent("Torn"))
+        try cards(folder.appendingPathComponent("Cards"))
         for kind in ["ExFAT", "MS-DOS FAT32"] { try camera(folder.appendingPathComponent("Camera \(kind)"), kind) }
         try counted(folder.appendingPathComponent("Counted"))
         try promises(folder.appendingPathComponent("Promises"))
@@ -547,6 +548,23 @@ import IOKit.pwr_mgt
         try journal.append(move("One"))
         precondition(journal.load().map(\.destination.lastPathComponent) == ["Two", "One"])
         precondition(journal.load()[1].file.modified.tv_nsec == file.modified.tv_nsec, "lost part of the date")
+    }
+
+    static func cards(_ folder: URL) throws {
+        // Two cards can have the same name and the same files in the Trash.
+        let review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        for name in ["A", "B"] { try put(folder.appendingPathComponent(name), "sand") }
+        let pair = ScannerEngine().run(roots: [folder.path], mode: .exact).groups[0]
+        let here = try Cleanup.move(pair[0], keeping: pair[1], exact: true, folder: review)
+        var line = try JSONSerialization.jsonObject(with: JSONEncoder().encode(here)) as! [String: Any]
+        line["volume"] = UUID().uuidString
+        let away = try JSONDecoder().decode(Relocation.self, from: JSONSerialization.data(withJSONObject: line))
+        let both = Journal.latest([away, here]).count
+        do { try Cleanup.restore(away) } catch let error as POSIXError { precondition(error.code == .ESTALE) }
+        precondition(both == 2 && !Cleanup.current(pair[0]), "kept \(both) entries, restored from wrong card: \(Cleanup.current(pair[0]))")
+        try Cleanup.restore(here)
+        precondition(Cleanup.current(pair[0]))
     }
 
     @MainActor static func camera(_ folder: URL, _ kind: String) throws {

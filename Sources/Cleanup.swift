@@ -5,7 +5,8 @@ struct Relocation: Identifiable, Codable {
     let destination: URL
     let volume: String?
     var date = Date()
-    var id: String { destination.path }
+    // Different cards can mount at the same path and reuse the same Trash names.
+    var id: String { (volume ?? "") + "\0" + destination.path }
 
     init(file: Item, destination: URL) {
         self.file = file
@@ -202,6 +203,9 @@ enum Cleanup {
         var s = stat()
         guard lstat(move.destination.path, &s) == 0 else {
             throw errno == ENOENT ? failure(.ENOENT, "This file is no longer where Dupebot moved it.") : failure()
+        }
+        if let drive = move.volume, volume(move.destination.path) != drive {
+            throw failure(.ESTALE, "Connect the drive where Dupebot moved this file and try again.")
         }
         // Size and date, not the file number: a drive that was connected again can have other numbers.
         guard s.st_mode & S_IFMT == S_IFREG, s.st_size == move.file.size, s.st_mtimespec.tv_sec == move.file.modified.tv_sec,
