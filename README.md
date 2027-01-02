@@ -69,7 +69,7 @@ Nothing moves until you confirm. Matching folders and apps are shown for review 
 - Many network drives have no Trash. Dupebot can scan them, but leaves their files in place.
 - On ExFAT and FAT drives, such as most camera cards, **Move to Folder…** isn't available. **Restore Files…** copies a file back there and leaves the other copy in the Trash.
 - **Similar images** finds a copy with a few percent cropped off. It can miss one with more than that cut away. Of the camera RAW formats, it compares only DNG.
-- **Monitor every 5 min** scans again while nothing is marked, also after you close the window. Dupebot then stays in the Dock, and its icon shows how many new sets it found. Click it to see them, or quit Dupebot to stop.
+- **Monitor every 5 min** scans again while nothing is marked. After you close the window, Dupebot stays in the Dock and keeps scanning, and the next scan clears your marks. Its icon shows how many new sets it found. Click it to see them, or quit Dupebot to stop.
 
 ## Build from source
 
