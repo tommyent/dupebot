@@ -1,4 +1,9 @@
-# Dupebot
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-on-dark.png">
+    <img src="docs/logo-on-light.png" alt="Dupebot" width="300">
+  </picture>
+</h1>
 
 Dupebot finds duplicate files on your Mac, shows you every copy side by side and moves the ones you pick to the Trash. If you change your mind, it puts them back.
 
