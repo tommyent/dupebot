@@ -34,7 +34,7 @@ enum Media {
 
     static func find(_ files: [Item], mode: Mode, progress: Progress) -> Report {
         let formats: Set<String> = mode == .images
-            ? ["png","jpg","jpeg","heif","heic","tif","tiff","gif","webp","bmp","dng","avif","psd","jp2","jxl","tga"]
+            ? ["png","jpg","jpeg","heif","heic","tif","tiff","gif","webp","bmp","dng","avif","psd","jp2","jxl","tga","jfif"]
             : ["mp3","wav","aif","aiff","aifc","flac","m4a","m4b","m4r","aac","caf","alac","ogg","oga","opus"]
         // Path order, so the same files always give the same sets.
         let items = files.filter { formats.contains(($0.name as NSString).pathExtension.lowercased()) }.sorted { $0.path < $1.path }

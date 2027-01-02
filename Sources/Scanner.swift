@@ -95,7 +95,7 @@ final class ScannerEngine {
         attrs.commonattr = ATTR_CMN_RETURNED_ATTRS | attrgroup_t(ATTR_CMN_NAME | ATTR_CMN_DEVID |
             ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FLAGS | ATTR_CMN_FILEID)
         attrs.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
-        let packages = Set(["app","bundle","framework","photoslibrary","photolibrary","musiclibrary","migratedphotolibrary","pkg","rtfd","pages","numbers","key","sparsebundle","backupbundle","xcodeproj","xcworkspace","plugin","kext","appex","vst","logicx","fcpbundle","imovielibrary","vmwarevm","band","component","vst3","lrdata","lrlibrary","cocatalog","graffle","oo3"])
+        let packages = Set(["app","bundle","framework","photoslibrary","photolibrary","musiclibrary","migratedphotolibrary","pkg","rtfd","pages","numbers","key","sparsebundle","backupbundle","xcodeproj","xcworkspace","plugin","kext","appex","vst","logicx","fcpbundle","imovielibrary","vmwarevm","band","component","vst3","lrdata","lrlibrary","cocatalog","graffle","oo3","aplibrary","photoboothlibrary","tvlibrary","scriv","dtbase2","textbundle","utm","pvm"])
         while let folder = pending.popLast(), !progress.isCancelled {
             if !ignored.isEmpty {
                 let key = pathKey(folder)
@@ -108,12 +108,18 @@ final class ScannerEngine {
             let application = (mode == .apps || containers) && ext == "app"
             if !application && !ext.isEmpty && (packages.contains(ext) ||
                 (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.isPackageKey]))?.isPackage == true) {
-                if chosen.contains(folder) { fail(folder + " — Dupebot doesn’t look inside packages, such as apps and photo libraries.") }
+                if chosen.contains(folder) { fail(folder + Self.package) }
                 continue
             }
             let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             guard fd >= 0 else { fail(folder + " — " + String(cString: strerror(errno))); continue }
             defer { close(fd) }
+            // An old "iPhoto Library" has no extension. Finder's own mark on the folder says that it is a package.
+            var info = [UInt8](repeating: 0, count: 32)
+            if !application && fgetxattr(fd, XATTR_FINDERINFO_NAME, &info, 32, 0, 0) == 32 && info[8] & 0x20 != 0 {
+                if chosen.contains(folder) { fail(folder + Self.package) }
+                continue
+            }
             var dir = stat()
             guard fstat(fd, &dir) == 0 else { fail(folder); continue }
             let directoryID = Identity(device: dir.st_dev, inode: dir.st_ino)
@@ -155,7 +161,8 @@ final class ScannerEngine {
                     if !ignored.isEmpty && ignored.contains(pathKey(path)) { continue }
                     if type == 2 {
                         // Everything in /System/Volumes/Data is also in its usual place, where the lists to ignore and to keep know it.
-                        if !Self.bins.contains(name) && path != "/System/Volumes" { pending.append(path) }
+                        // A scan of the whole startup disk leaves out what belongs to macOS and installed software.
+                        if !Self.bins.contains(name) && !["/System", "/Library", "/System/Volumes"].contains(path) { pending.append(path) }
                         continue
                     }
                     if mode == .apps { continue }
@@ -203,6 +210,7 @@ final class ScannerEngine {
         return report
     }
 
+    private static let package = " — Dupebot doesn’t look inside packages, such as apps and photo libraries."
     // Where a NAS keeps deleted files and old versions. It clears these out by itself, so a copy there is no spare.
     private static let bins: Set = ["#recycle", "@Recycle", "#snapshot", "@Recently-Snapshot"]
     private static let suffix = try! NSRegularExpression(pattern: #"(?:[ _.-]+copy(?: \d+)?|\s*\(\d{1,3}\))+$"#)

@@ -62,11 +62,13 @@ Nothing moves until you confirm. Matching folders and apps are shown for review 
 ## Good to know
 
 - Dupebot skips hidden files, empty files, files that are only in the cloud, the contents of packages such as photo libraries, and the folders where a NAS keeps deleted files. It also skips what it moved to a folder itself.
+- A scan of the whole startup disk leaves out `/System` and `/Library`.
+- Some folders need every file they hold, such as a project, a website or a copied DVD. Don't scan those, or add them to **always keep** in **Scan options…**.
 - A folder with hidden files, empty files, packages or links in it isn't listed as a matching folder. The duplicates inside it are.
 - A copy you made in Finder on the same drive can share its space with the original. Removing it then frees less than its size.
 - Many network drives have no Trash. Dupebot can scan them, but leaves their files in place.
 - On ExFAT and FAT drives, such as most camera cards, **Move to Folder…** isn't available. **Restore Files…** copies a file back there and leaves the other copy in the Trash.
-- **Similar images** finds a copy with a few percent cropped off. It can miss one with more than that cut away.
+- **Similar images** finds a copy with a few percent cropped off. It can miss one with more than that cut away. Of the camera RAW formats, it compares only DNG.
 - **Monitor every 5 min** scans again while nothing is marked, also after you close the window. Dupebot then stays in the Dock, and its icon shows how many new sets it found. Click it to see them, or quit Dupebot to stop.
 
 ## Build from source

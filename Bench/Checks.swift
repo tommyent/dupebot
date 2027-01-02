@@ -1,6 +1,7 @@
 import AppKit
 import AVFAudio
 import ImageIO
+import IOKit.pwr_mgt
 
 // DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swiftc -swift-version 5 -target arm64-apple-macosx13.0 -parse-as-library Sources/{Scanner,Media,Cleanup,Library,Review,Preview}.swift Bench/Checks.swift -o .build/checks && .build/checks
 @main struct Checks {
@@ -73,6 +74,12 @@ import ImageIO
         try added(folder.appendingPathComponent("Added"))
         try watched(folder.appendingPathComponent("Watched"))
         try skipped(folder.appendingPathComponent("Skipped"))
+        try originals(folder.appendingPathComponent("Originals"))
+        try kept(folder.appendingPathComponent("Kept"))
+        try libraries(folder.appendingPathComponent("Libraries"))
+        try startup()
+        try patterns(folder.appendingPathComponent("Patterns"))
+        try awake(folder.appendingPathComponent("Awake"))
         try linked(folder.appendingPathComponent("Linked"))
         try broken(folder.appendingPathComponent("Broken"))
         try shared(folder.appendingPathComponent("Shared"))
@@ -762,6 +769,94 @@ import ImageIO
         try FileManager.default.removeItem(at: library.moves[0].destination)
         library.restore(); settle(library)
         precondition(library.moves.isEmpty && library.errors.count == 1, "kept offering a file that is gone")
+    }
+
+    @MainActor static func originals(_ folder: URL) throws {
+        // The original stays when its whole folder was duplicated, and when its copy's date was rounded down by a FAT drive.
+        func write(_ path: String, _ text: String, _ date: Int) throws {
+            let url = folder.appendingPathComponent(path)
+            try put(url, text)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(date))], ofItemAtPath: url.path)
+        }
+        for copy in ["Photos", "Photos copy", "Photos 2"] { try write("\(copy)/Fern.jpg", "fern", 1_700_000_000) }
+        try write("Mac/Moss.jpg", "moss", 1_700_000_001)
+        try write("Stick/Moss.jpg", "moss", 1_700_000_000)
+        let library = Library()
+        library.add([folder]); library.scan(); settle(library)
+        for newest in [true, false] {
+            library.select(library.page.visible, newest: newest)
+            let left = Set(library.page.visible.flatMap(\.items).filter { !library.selected.contains($0.id) }.map { $0.url.deletingLastPathComponent().lastPathComponent })
+            precondition(left == ["Photos", "Mac"], "kept \(left) with newest \(newest)")
+        }
+    }
+
+    @MainActor static func kept(_ folder: URL) throws {
+        // One of two kept copies is gone. The other one is enough to remove the marked copy.
+        for name in ["A", "B", "C"] { try put(folder.appendingPathComponent("\(name)/Fern.txt"), "fern") }
+        let review = folder.appendingPathComponent("Review")
+        try FileManager.default.createDirectory(at: review, withIntermediateDirectories: true)
+        let library = Library()
+        library.add([folder]); library.scan(); settle(library)
+        let items = library.page.visible[0].items
+        library.selected = [items[2].id]
+        try FileManager.default.removeItem(at: items[0].url)
+        library.cleanup(to: review); settle(library)
+        precondition(!Cleanup.current(items[2]) && Cleanup.current(items[1]), "refused, with a good copy left: \(library.errors.map(\.message))")
+    }
+
+    static func libraries(_ folder: URL) throws {
+        // Finder's mark makes a folder a package, also without an extension in its name.
+        for name in ["Old Library", "Export"] { try put(folder.appendingPathComponent("\(name)/Fern.jpg"), "fern") }
+        let old = folder.appendingPathComponent("Old Library").path
+        var info = [UInt8](repeating: 0, count: 32)
+        info[8] = 0x20
+        precondition(setxattr(old, XATTR_FINDERINFO_NAME, info, 32, 0, 0) == 0, "couldn't set the mark")
+        var report = ScannerEngine().run(roots: [folder.path], mode: .exact)
+        precondition(report.count == 1 && report.groups.isEmpty && report.errors.isEmpty, "looked inside a package: \(report.count)")
+        report = ScannerEngine().run(roots: [old], mode: .exact)
+        precondition(report.count == 0 && report.errors.count == 1, "said nothing about the chosen package")
+    }
+
+    static func startup() throws {
+        // The whole startup disk, without the folders that hold anything else.
+        let others = try FileManager.default.contentsOfDirectory(atPath: "/").filter { $0 != "System" && $0 != "Library" }.map { "/" + $0 }
+        let report = ScannerEngine().run(roots: ["/"], mode: .size, options: Options(ignored: Set(others)))
+        precondition(report.count == 0, "scanned \(report.count) files of macOS")
+    }
+
+    @MainActor static func patterns(_ folder: URL) throws {
+        for name in ["A", "B"] { for file in ["Fern.jpg", "Moss.png"] { try put(folder.appendingPathComponent("\(name)/\(file)"), file) } }
+        let library = Library(), saved = library.extensions
+        defer { library.extensions = saved }
+        library.add([folder])
+        for (text, sets) in [("*.jpg", 1), ("jpg;png", 0), (".png, *.jpg", 0), ("", 2)] {
+            library.extensions = text
+            library.scan(); settle(library)
+            precondition(library.page.visible.count == sets, "\(text) left \(library.page.visible.count) sets")
+        }
+        library.setFilter(\.ext, "*.png")
+        precondition(library.page.visible.count == 1, "the filter didn't take *.png")
+        for (name, kind) in [("a.CR3", Kind.image), ("a.arw", .image), ("a.jfif", .image), ("a.mts", .video), ("a.m4b", .audio)] {
+            let item = Item(path: "/" + name, id: Identity(device: 0, inode: 0), size: 1, modified: timespec())
+            precondition(Kind.classify(item) == kind, name)
+        }
+    }
+
+    @MainActor static func awake(_ folder: URL) throws {
+        func holding() -> Bool {
+            var all: Unmanaged<CFDictionary>?
+            guard IOPMCopyAssertionsByProcess(&all) == kIOReturnSuccess, let list = all?.takeRetainedValue() as? [Int: [[String: Any]]] else { return false }
+            return list[Int(getpid())] != nil
+        }
+        try put(folder.appendingPathComponent("Fern.txt"), "fern")
+        let library = Library()
+        library.add([folder]); library.scan()
+        precondition(holding(), "the Mac may sleep during a scan")
+        settle(library)
+        precondition(!holding(), "the Mac is kept awake after the scan")
+        library.scan(automatic: true)
+        precondition(!holding(), "monitoring keeps the Mac awake")
+        settle(library)
     }
 
     static func counted(_ folder: URL) throws {

@@ -69,15 +69,20 @@ enum Kind: String, CaseIterable {
 
     static func classify(_ item: Item) -> Kind {
         switch (item.name as NSString).pathExtension.lowercased() {
-        case "png","jpg","jpeg","tif","tiff","heic","heif","bmp","dng","webp","avif","gif","svg","psd","cr2","nef","raw","ico": .image
+        case "png","jpg","jpeg","tif","tiff","heic","heif","bmp","dng","webp","avif","gif","svg","psd","ico","jfif","heics","jp2","jxl","tga","raw","cr2","cr3","crw","nef","nrw","arw","srf","raf","orf","rw2","pef","srw": .image
         case "txt","md","log","rtf","pdf","csv","tsv","doc","docx","xls","xlsx","ppt","pptx","odt","ods","epub","pages","key","numbers": .document
         case "swift","rs","go","py","c","cpp","hpp","h","cs","m","mm","sh","bash","zsh","pl","java","kt","js","jsx","ts","tsx","css","html","json","toml","rb","xml","yml","yaml","sql","php","lua","dart","vue": .code
         case "zip","zipx","7z","tar","gz","bz2","rar","xz","tgz","zst","dmg","jar","cbz": .archive
-        case "mp3","m4a","opus","ogg","caf","aiff","aif","aac","flac","wav","alac": .audio
-        case "mp4","mkv","mov","webm","m4v","avi","wmv","mpg","mpeg": .video
+        case "mp3","m4a","m4b","m4r","opus","ogg","oga","caf","aiff","aif","aifc","aac","flac","wav","wma","alac": .audio
+        case "mp4","mkv","mov","webm","m4v","avi","wmv","mpg","mpeg","mts","m2ts","3gp","flv","vob": .video
         default: .other
         }
     }
+}
+
+extension Item {
+    // FAT drives round a date down to an even second, so a copy on a stick would seem older than its original.
+    var age: Int { modified.tv_sec / 2 }
 }
 
 struct Totals {
@@ -113,7 +118,7 @@ struct ScanPage {
     var marked: [Item] { selected.isEmpty ? [] : visible.flatMap(\.items).filter { selected.contains($0.id) } }
 
     mutating func filter() {
-        let suffix = ext.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+        let suffix = ext.trimmingCharacters(in: CharacterSet(charactersIn: "*. ")).lowercased()
         let root = location.map(pathKey)
         visible = groups.filter { row in
             guard kind == .all ? row.kind != .app && row.kind != .folder : row.kind == kind else { return false }
@@ -179,9 +184,10 @@ struct Cluster: Identifiable {
     init(_ group: [Item]) { self.init(group, kind: nil) }
     init(_ group: [Item], kind: Kind?, id: Identity? = nil) {
         items = group.sorted {
-            if $0.modified.tv_sec != $1.modified.tv_sec { return $0.modified.tv_sec < $1.modified.tv_sec }
+            if $0.age != $1.age { return $0.age < $1.age }
             if $0.name.count != $1.name.count { return $0.name.count < $1.name.count }
-            return $0.path < $1.path
+            // Folder by folder: in a whole path "Photos copy/" sorts before "Photos/", and the copy would be kept.
+            return $0.path.split(separator: "/").lexicographicallyPrecedes($1.path.split(separator: "/"))
         }
         self.id = id ?? items[0].id
         self.kind = kind ?? Kind.classify(items[0])
@@ -248,8 +254,18 @@ struct DeletionReview: Identifiable {
         next.filter()
         page = next
     }
-    @Published var scanner: Progress?
-    @Published var moving = false
+    @Published var scanner: Progress? { didSet { rest() } }
+    @Published var moving = false { didSet { rest() } }
+    // Keeps the Mac from going to sleep in the middle of a long scan.
+    private var awake: NSObjectProtocol?
+    private func rest() {
+        guard scanner == nil && !moving, let token = awake else { return }
+        ProcessInfo.processInfo.endActivity(token)
+        awake = nil
+    }
+    private func stayAwake(_ reason: String) {
+        if awake == nil { awake = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: reason) }
+    }
     @Published private(set) var moves: [Relocation]
     private let journal: Journal?
     init(journal: Journal? = nil) {
@@ -307,9 +323,10 @@ struct DeletionReview: Identifiable {
         guard !busy, !roots.isEmpty else { return }
         let progress = Progress(totalUnitCount: -1)
         scanner = progress
+        if !automatic { stayAwake("Scanning") }
         let locations = roots, method = mode
-        let excluded = extensions.lowercased().split(whereSeparator: { $0 == "," || $0.isWhitespace })
-            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+        let excluded = extensions.lowercased().split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace })
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "*.")) }
         let opts = Options(includeContainers: true, minimum: Int64(min(1_000_000_000, max(0, minimum))) * 1024, ignored: Set(ignored), extensions: Set(excluded),
                            aside: Dictionary(moves.map { (pathKey($0.destination.path), $0.file) }, uniquingKeysWith: { $1 }))
         let previous = automatic ? Set(groups.flatMap { $0.items.map(\.id) }) : []
@@ -357,8 +374,8 @@ struct DeletionReview: Identifiable {
         var ids = selected.subtracting(rows.flatMap { $0.items.map(\.id) })
         for row in rows {
             // Finder gives a copy its original's date. Among equally new files keep the shortest name, not "Fern copy".
-            let latest = row.items.last!.modified.tv_sec
-            let keeper = row.items.first(where: isProtected) ?? (newest ? row.items.first { $0.modified.tv_sec == latest }! : row.items[0])
+            let latest = row.items.last!.age
+            let keeper = row.items.first(where: isProtected) ?? (newest ? row.items.first { $0.age == latest }! : row.items[0])
             for file in row.items where file.id != keeper.id && !isProtected(file) { ids.insert(file.id) }
         }
         selected = ids
@@ -375,9 +392,10 @@ struct DeletionReview: Identifiable {
 
     func cleanup(to destination: URL?) {
         guard !busy, canMove, mode == .exact || destination != nil else { return }
-        var pairs = [(Item,Item)]()
+        var pairs = [(Item,[Item])]()
         for group in page.visible where group.kind != .app && group.kind != .folder {
-            guard let keep = group.items.first(where: { !selected.contains($0.id) }) else { return }
+            let keep = group.items.filter { !selected.contains($0.id) }
+            guard !keep.isEmpty else { return }
             for item in group.items where selected.contains(item.id) && !isProtected(item) {
                 pairs.append((item, keep))
             }
@@ -385,13 +403,15 @@ struct DeletionReview: Identifiable {
         guard pairs.count == page.marked.count, !pairs.isEmpty else { return }
         let exact = mode == .exact
         moving = true; monitoring = false
+        stayAwake("Moving files")
         let jobs = pairs, journal = journal, date = Date()
         DispatchQueue.global(qos: .userInitiated).async {
             var completed = [Relocation]()
             var failures = [Issue]()
             var refused = [TrashRefusal]()
-            for (file, keeper) in jobs {
+            for (file, kept) in jobs {
                 do {
+                    let keeper = kept.first(where: Cleanup.current) ?? kept[0]
                     var move = try Cleanup.move(file, keeping: keeper, exact: exact, folder: destination)
                     move.date = date
                     completed.append(move)
@@ -450,6 +470,7 @@ struct DeletionReview: Identifiable {
         let entries = entries ?? moves
         guard !busy, !entries.isEmpty else { return }
         moving = true; monitoring = false
+        stayAwake("Restoring files")
         DispatchQueue.global(qos: .userInitiated).async {
             var movedBack = [Relocation](), lost = Set<String>(), failures = [Issue](), done = Set<String>(), copies = 0
             for entry in entries.reversed() {
