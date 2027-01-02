@@ -70,6 +70,7 @@ import ImageIO
         try counted(folder.appendingPathComponent("Counted"))
         try aside(folder.appendingPathComponent("Aside"))
         try added(folder.appendingPathComponent("Added"))
+        try watched(folder.appendingPathComponent("Watched"))
         try skipped(folder.appendingPathComponent("Skipped"))
         try linked(folder.appendingPathComponent("Linked"))
         try broken(folder.appendingPathComponent("Broken"))
@@ -619,6 +620,26 @@ import ImageIO
         // A scan that was stopped shows nothing.
         library.clear(); library.scan(); library.scanner?.cancel(); settle(library)
         precondition(library.groups.isEmpty && library.status == "Scan stopped", library.status)
+    }
+
+    @MainActor static func watched(_ folder: URL) throws {
+        // While no window is in front, the Dock icon counts the sets that weren't there when one last was.
+        let app = NSApplication.shared, library = Library()
+        func rescan(_ count: String?, _ line: Int = #line) {
+            library.scan(automatic: true); settle(library)
+            precondition(app.dockTile.badgeLabel == count, "\(line): \(app.dockTile.badgeLabel ?? "no number") instead of \(count ?? "none")")
+        }
+        for name in ["A", "B"] { try put(folder.appendingPathComponent("\(name)/Fern"), "moss") }
+        library.add([folder]); library.scan(); settle(library)
+        rescan(nil)
+        for name in ["A", "B"] { try put(folder.appendingPathComponent("\(name)/Oak"), "bark") }
+        rescan("1")
+        for name in ["A", "B"] { try put(folder.appendingPathComponent("\(name)/Elm"), "leaf") }
+        rescan("2"); rescan("2")
+        try FileManager.default.removeItem(at: folder.appendingPathComponent("B/Oak"))
+        rescan("1")
+        library.look()
+        rescan(nil)
     }
 
     static func skipped(_ folder: URL) throws {

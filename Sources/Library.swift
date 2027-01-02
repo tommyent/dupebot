@@ -259,6 +259,12 @@ struct DeletionReview: Identifiable {
     }
     @Published private(set) var deletionReview: DeletionReview?
     @Published var monitoring = false
+    // The files that were listed when the window was last in front, once a scan has run behind it.
+    private var seen: Set<Item.ID>?
+    func look() {
+        seen = nil
+        NSApp.dockTile.badgeLabel = nil
+    }
     @Published var ignored = UserDefaults.standard.stringArray(forKey: "ignored") ?? [] {
         didSet { UserDefaults.standard.set(ignored, forKey: "ignored") }
     }
@@ -329,9 +335,15 @@ struct DeletionReview: Identifiable {
                 self.errors = result.errors.map { Issue(file: nil, message: $0) }
                 let sets = self.page.totals[method == .apps ? .app : .all]?.count ?? 0
                 self.status = "\(result.count.formatted()) scanned   ·   \(sets.formatted()) \(sets == 1 ? "set" : "sets")   ·   \(elapsed)"
-                if automatic && sorted.contains(where: { $0.items.contains { !previous.contains($0.id) } }) {
-                    NSApp.requestUserAttention(.informationalRequest)
+                guard automatic else { return }
+                let known = self.seen ?? previous
+                // Matching folders repeat files that are counted already.
+                let fresh = sorted.filter { $0.kind != .folder && $0.items.contains { !known.contains($0.id) } }
+                if NSApp.keyWindow == nil {
+                    self.seen = known
+                    NSApp.dockTile.badgeLabel = fresh.isEmpty ? nil : fresh.count.formatted()
                 }
+                if fresh.contains(where: { $0.items.contains { !previous.contains($0.id) } }) { NSApp.requestUserAttention(.informationalRequest) }
             }
         }
     }

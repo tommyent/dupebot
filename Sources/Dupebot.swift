@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import QuickLook
+import QuickLookUI
 
 @MainActor final class Delegate: NSObject, NSApplicationDelegate {
     static let library: Library = {
@@ -8,7 +9,20 @@ import QuickLook
         library.roots = UserDefaults.standard.stringArray(forKey: "roots") ?? []
         return library
     }()
-    private var waiting: AnyCancellable?
+    private var waiting: AnyCancellable?, timer: AnyCancellable?, looked: AnyCancellable?
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        timer = Timer.publish(every: 300, on: .main, in: .common).autoconnect().sink { _ in
+            let windows = NSApp.windows.filter { $0.isVisible || $0.isMiniaturized }
+            // Marks go with each scan, so they hold one back, but not once the window is closed.
+            if Self.library.monitoring && (Self.library.selected.isEmpty || !windows.contains(where: \.canBecomeMain)) &&
+                !windows.contains(where: { $0.isSheet || $0 is QLPreviewPanel }) { Self.library.scan(automatic: true) }
+        }
+        looked = NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification).sink { _ in Self.library.look() }
+    }
+
+    // While it monitors, Dupebot stays in the Dock without a window.
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { !Self.library.monitoring }
 
     // Quitting halfway could leave part of a file on a camera card, or a moved file that Restore doesn't know.
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
@@ -60,7 +74,6 @@ struct FinderView: View {
     @State private var targeted = false
     @State private var warning = ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 27
     @AppStorage("warnOlder") private var warnOlder = true
-    private let timer = Timer.publish(every: 300, on: .main, in: .common).autoconnect()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -107,9 +120,6 @@ struct FinderView: View {
             return true
         } isTargeted: { targeted = $0 }
         .quickLookPreview(preview, in: model.page.current?.row.items.map(\.url) ?? [])
-        .onReceive(timer) { _ in
-            if model.monitoring && model.selected.isEmpty && !options && !confirm && !problems && !restoring && !looking { model.scan(automatic: true) }
-        }
         .onChange(of: model.mode) { _ in looking = false; editing = nil }
         .onChange(of: model.roots) { UserDefaults.standard.set($0, forKey: "roots") }
         .onChange(of: model.page.visible.isEmpty) { if $0 { looking = false } }
@@ -217,7 +227,7 @@ struct FinderView: View {
             }
             Divider()
             Toggle("Monitor every 5 min", isOn: $model.monitoring).disabled(model.roots.isEmpty)
-                .help("Rescan while this window is open and nothing is selected.")
+                .help("Scans again while nothing is marked. After you close the window, Dupebot stays in the Dock and shows there how many new sets it found.")
             Button { options = true } label: { Label("Scan options…", systemImage: "slider.horizontal.3") }
                 .buttonStyle(.plain)
         }.padding(16).disabled(model.busy)
