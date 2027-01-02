@@ -753,10 +753,16 @@ import IOKit.pwr_mgt
 
     static func tables(_ folder: URL) throws {
         try put(folder.appendingPathComponent("Inch.tsv"), "part\tsize\npipe\t5\"\nbolt\t2\n")
-        try put(folder.appendingPathComponent("Comma.csv"), "name;amount\nFern;1,50\n")
+        try put(folder.appendingPathComponent("Comma.csv"), "\"name, code\";amount\nFern;1,50\n")
+        try put(folder.appendingPathComponent("Tags.csv"), "\"a;b;c\",amount\nFern,2\n")
+        let expected = [
+            "Inch.tsv": [["part", "size"], ["pipe", "5\""], ["bolt", "2"]],
+            "Comma.csv": [["name, code", "amount"], ["Fern", "1,50"]],
+            "Tags.csv": [["a;b;c", "amount"], ["Fern", "2"]]
+        ]
         for file in files(folder) {
             guard case let .table(rows) = PreviewContent.read(file) else { fatalError("no table for \(file.name)") }
-            precondition(rows == (file.name == "Inch.tsv" ? [["part", "size"], ["pipe", "5\""], ["bolt", "2"]] : [["name", "amount"], ["Fern", "1,50"]]), "\(rows)")
+            precondition(rows == expected[file.name], "\(file.name): \(rows)")
         }
     }
 

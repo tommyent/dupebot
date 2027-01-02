@@ -36,13 +36,26 @@ enum PreviewContent {
                 text = value
             }
             if ext == "csv" || ext == "tsv" {
-                // Where a comma is the decimal sign, a CSV file has semicolons between its cells.
-                let first = text.prefix { !$0.isNewline }
-                let semicolons = first.filter { $0 == ";" }.count > first.filter { $0 == "," }.count
-                return .table(records(text, separator: ext == "tsv" ? "\t" : semicolons ? ";" : ","))
+                return .table(records(text, separator: ext == "tsv" ? "\t" : csvSeparator(text)))
             }
             return .text(text, item.size > count)
         }) ?? .icon
+    }
+
+    private static func csvSeparator(_ text: String) -> Character {
+        var commas = 0, semicolons = 0, quoted = false, start = true
+        for c in text {
+            if c == "\"" && (quoted || start) {
+                quoted.toggle()
+                start = !quoted
+            } else if !quoted {
+                if c.isNewline { break }
+                if c == "," { commas += 1 }
+                if c == ";" { semicolons += 1 }
+                start = c == "," || c == ";"
+            }
+        }
+        return semicolons > commas ? ";" : ","
     }
 
     static func records(_ text: String, separator: Character) -> [[String]] {
