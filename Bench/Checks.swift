@@ -598,16 +598,19 @@ import ImageIO
     }
 
     static func pictures(_ folder: URL) throws {
-        // Pages that are mostly white, and one design in two colors, are different pictures. A small, rough JPEG of one is not.
+        // Pages that are mostly white, one design in two colors, and two lights in the dark are different pictures.
+        // A small, rough JPEG of one is not, nor is one with 4% cut off in a corner.
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        func draw(_ name: String, _ side: Int, paper: CGColor, ink: CGColor, seed: Int) throws {
+        func draw(_ name: String, _ side: Int, paper: CGColor, ink: CGColor, seed: Int, cut: Double = 0, light: CGPoint? = nil) throws {
             let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
                                     space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-            context.scaleBy(x: Double(side) / 100, y: Double(side) / 100)
+            context.scaleBy(x: Double(side) / (100 - cut), y: Double(side) / (100 - cut))
+            context.translateBy(x: -cut, y: 0)
             context.setFillColor(paper)
             context.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
             context.setFillColor(ink)
-            for line in 0..<14 { context.fill(CGRect(x: 8, y: 7 * line + 2, width: (line * line * seed + 31 * seed) % 80, height: 3)) }
+            if let light { context.fillEllipse(in: CGRect(x: light.x, y: light.y, width: 12, height: 12)) }
+            else { for line in 0..<14 { context.fill(CGRect(x: 8, y: 7 * line + 2, width: (line * line * seed + 31 * seed) % 80, height: 3)) } }
             let type = name.hasSuffix("png") ? "public.png" : "public.jpeg"
             let file = CGImageDestinationCreateWithURL(folder.appendingPathComponent(name) as CFURL, type as CFString, 1, nil)!
             CGImageDestinationAddImage(file, context.makeImage()!, [kCGImageDestinationLossyCompressionQuality: 0.3] as CFDictionary)
@@ -620,8 +623,11 @@ import ImageIO
         try draw("red.png", 800, paper: red, ink: white, seed: 9)
         try draw("blue.png", 800, paper: blue, ink: white, seed: 9)
         for name in ["blank 1.png", "blank 2.png"] { try draw(name, 300, paper: white, ink: white, seed: 1) }
+        try draw("page 2 cut.png", 760, paper: white, ink: black, seed: 2, cut: 4)
+        try draw("light 1.png", 400, paper: black, ink: white, seed: 0, light: CGPoint(x: 40, y: 50))
+        try draw("light 2.png", 400, paper: black, ink: white, seed: 0, light: CGPoint(x: 44, y: 47))
         let found = sets(folder, .images)
-        precondition(found == [["page 1.png", "page 1 small.jpg"]], "\(found)")
+        precondition(found == [["page 1.png", "page 1 small.jpg"], ["page 2.png", "page 2 cut.png"]], "\(found)")
     }
 
     static func tracks(_ folder: URL) throws {

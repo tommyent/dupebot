@@ -63,7 +63,7 @@ Nothing moves until you confirm. Matching folders and apps are shown for review 
 
 - Dupebot skips hidden files, empty files, files that are only in the cloud, and the contents of packages such as photo libraries.
 - Many network drives have no Trash. Dupebot can scan them, but leaves their files in place.
-- **Similar images** can miss a copy that was cropped.
+- **Similar images** finds a copy with a few percent cropped off. It can miss one with more than that cut away.
 - **Monitor every 5 min** scans again while the window is open. Closing the window quits Dupebot.
 
 ## Build from source

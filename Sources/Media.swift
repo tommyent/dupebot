@@ -8,19 +8,28 @@ enum Media {
     // is their correlation: 1 for the same pattern, about 0 for unrelated ones, whatever the brightness or volume.
     struct Signature {
         let shape: [Float]
-        let color: [Float]    // pictures: the hue in a 4 by 4 grid, zero for gray at any brightness
+        let hues: [Float]     // pictures: the hue in a 16 by 16 grid, zero for gray at any brightness
+        let color: [Float]    // pictures: the same in a 4 by 4 grid
         let measure: Double   // pictures: the logarithm of the aspect ratio. Tracks: seconds.
+        let soft: [Float]     // pictures: `shape` a little blurred, for finding crops. Empty if nearly all of it is one spot.
 
         // Nil when there is no pattern to compare, as in a blank page or a steady tone.
-        init?(_ values: [Float], color: [Float] = [], measure: Double, least: Float) {
-            let mean = vDSP.mean(values)
-            let centered = vDSP.add(-mean, values)
-            let length = vDSP.sumOfSquares(centered).squareRoot()
-            guard length > least * Float(values.count).squareRoot() else { return nil }
-            shape = vDSP.divide(centered, length)
-            self.color = color
+        init?(_ values: [Float], hues: [Float] = [], measure: Double, least: Float) {
+            guard let shape = pattern(values, least: least) else { return nil }
+            self.shape = shape
+            self.hues = hues
+            color = coarse(hues)
             self.measure = measure
+            // A light in the dark looks like a crop of any other light in the dark.
+            let spread = 1 / vDSP.sumOfSquares(vDSP.multiply(shape, shape))
+            soft = hues.isEmpty || spread < 64 ? [] : pattern(blurred(shape), least: 0) ?? []
         }
+    }
+
+    private static func pattern(_ values: [Float], least: Float) -> [Float]? {
+        let centered = vDSP.add(-vDSP.mean(values), values)
+        let length = vDSP.sumOfSquares(centered).squareRoot()
+        return length > least * Float(values.count).squareRoot() ? vDSP.divide(centered, length) : nil
     }
 
     static func find(_ files: [Item], mode: Mode, progress: Progress) -> Report {
@@ -60,10 +69,102 @@ enum Media {
     }
     static func limit(_ mode: Mode) -> Float { mode == .images ? 0.92 : 0.67 }
 
+    // Whether one picture is the other with up to a tenth of its width or height cut off. Trims the sides of one, in
+    // smaller and smaller steps, for as long as that brings it closer to the other.
+    static func cropped(_ a: Signature, _ b: Signature) -> Bool {
+        guard !a.soft.isEmpty, !b.soft.isEmpty, abs(a.measure - b.measure) < 0.06,
+              vDSP.maximumMagnitude(vDSP.subtract(a.color, b.color)) < 0.12 else { return false }
+        return [(a, b), (b, a)].contains { whole, part in
+            var trim = [Float](repeating: 0, count: 4), best = vDSP.dot(whole.soft, part.soft)
+            for step: Float in [0.03, 0.01, 0.005] {
+                var closer = true
+                while closer {
+                    closer = false
+                    for edge in 0..<4 { for change in [step, -step] {
+                        var next = trim
+                        next[edge] = max(0, next[edge] + change)
+                        guard next != trim, next[0] + next[1] < 0.101, next[2] + next[3] < 0.101,
+                              let left = pattern(cut(whole.soft[...], next), least: 0) else { continue }
+                        let score = vDSP.dot(left, part.soft)
+                        if score > best + 0.0005 { (best, trim, closer) = (score, next, true) }
+                    } }
+                }
+                if best < 0.88 { return false }
+            }
+            let left = coarse(stride(from: 0, to: 768, by: 256).flatMap { cut(whole.hues[$0..<$0 + 256], trim) })
+            return best >= 0.975 && vDSP.maximumMagnitude(vDSP.subtract(left, part.color)) < 0.065
+        }
+    }
+
+    // A picture's pattern, and what trimming each of its sides changes in it, all at right angles to one another.
+    private static func ways(_ soft: [Float]) -> [[Float]] {
+        guard !soft.isEmpty else { return [] }
+        return (0..<4).reduce(into: [soft]) { ways, edge in
+            let (less, more) = (-0.02, 0.02) as (Float, Float)
+            func moved(_ by: Float) -> [Float] { cut(soft[...], (0..<4).map { $0 == edge ? by : 0 }) }
+            var change = vDSP.subtract(moved(more), moved(less))
+            change = vDSP.add(-vDSP.mean(change), change)
+            for way in ways { change = vDSP.subtract(change, vDSP.multiply(vDSP.dot(way, change), way)) }
+            if let change = pattern(change, least: 0) { ways.append(change) }
+        }
+    }
+
+    // Whether those make up most of another picture's pattern. Crops do, and this rules out the rest in far less time.
+    private static func near(_ ways: [[Float]], _ soft: [Float]) -> Bool {
+        guard !ways.isEmpty, !soft.isEmpty else { return false }
+        var share: Float = 0
+        for way in ways { let part = vDSP.dot(way, soft); share += part * part }
+        return share >= 0.81
+    }
+
+    // The averages of 4 by 4 cells, for each color of a 16 by 16 grid.
+    private static func coarse(_ hues: [Float]) -> [Float] {
+        var color = [Float](repeating: 0, count: hues.count / 16)
+        for at in hues.indices { color[at / 256 * 16 + at % 256 / 64 * 4 + at % 16 / 4] += hues[at] / 16 }
+        return color
+    }
+
+    // A square grid without a share of its left, right, top and bottom, stretched back to its size.
+    private static func cut(_ grid: ArraySlice<Float>, _ trim: [Float]) -> [Float] {
+        let side = Int(Double(grid.count).squareRoot())
+        // For each new point, the old one before it and how far past that it is.
+        func places(_ low: Float, _ high: Float) -> [(Int, Float)] {
+            (0..<side).map {
+                let place = Float(side) * low + (Float($0) + 0.5) * (1 - low - high) - 0.5
+                let whole = min(max(Int(place), 0), side - 2)
+                return (whole, min(max(place - Float(whole), 0), 1))
+            }
+        }
+        let columns = places(trim[0], trim[1]), rows = places(trim[2], trim[3])
+        return grid.withUnsafeBufferPointer { grid in
+            [Float](unsafeUninitializedCapacity: grid.count) { out, count in
+                for (y, down) in rows { for (x, right) in columns {
+                    let at = y * side + x
+                    let above = grid[at] + (grid[at + 1] - grid[at]) * right
+                    let below = grid[at + side] + (grid[at + side + 1] - grid[at + side]) * right
+                    out[count] = above + (below - above) * down
+                    count += 1
+                } }
+            }
+        }
+    }
+
+    // Each point of a square grid mixed with its neighbors, 1 2 1 across and then down.
+    private static func blurred(_ grid: [Float]) -> [Float] {
+        let side = Int(Double(grid.count).squareRoot())
+        func mixed(_ grid: [Float], _ step: Int, _ place: (Int) -> Int) -> [Float] {
+            grid.indices.map {
+                (grid[place($0) > 0 ? $0 - step : $0] + 2 * grid[$0] + grid[place($0) < side - 1 ? $0 + step : $0]) / 4
+            }
+        }
+        return mixed(mixed(grid, 1) { $0 % side }, side) { $0 / side }
+    }
+
     // Each file joins the first set whose first file it matches. All scores come from one matrix product per block.
     private static func sets(_ list: [Signature], mode: Mode, progress: Progress) -> [[Int]] {
         guard let width = list.first?.shape.count else { return [] }
-        let count = list.count, block = 256, least = limit(mode)
+        // Pictures that are only a little alike get a second look, as one may be a crop of the other.
+        let count = list.count, block = 256, least = limit(mode), lowest = mode == .images ? 0.3 : least
         let rows = list.flatMap(\.shape)
         var columns = [Float](repeating: 0, count: rows.count)
         vDSP_mtrans(rows, 1, &columns, 1, vDSP_Length(width), vDSP_Length(count))
@@ -76,18 +177,27 @@ enum Media {
                 vDSP_mmul($0.baseAddress! + start * width, 1, columns, 1, &scores, 1, vDSP_Length(size), vDSP_Length(count), vDSP_Length(width))
             }
             scores.withUnsafeBufferPointer { scores in
-                for a in start..<start + size where !taken[a] {
-                    var group = [a]
+                for a in start..<start + size where !taken[a] && !progress.isCancelled {
+                    var rest = [Int]()
                     let row = (a - start) * count
-                    for b in a + 1..<max(a + 1, count) where scores[row + b] >= least && !taken[b] && alike(list[a], list[b], mode: mode) {
-                        group.append(b)
-                        taken[b] = true
+                    for b in a + 1..<max(a + 1, count) where scores[row + b] >= lowest && !taken[b] { rest.append(b) }
+                    var same = rest.map { scores[row + $0] >= least && alike(list[a], list[$0], mode: mode) }
+                    if mode == .images && same.contains(false) {
+                        let ways = ways(list[a].soft)
+                        same.withUnsafeMutableBufferPointer { same in
+                            DispatchQueue.concurrentPerform(iterations: rest.count) {
+                                let b = list[rest[$0]]
+                                if !same[$0] && near(ways, b.soft) { same[$0] = cropped(list[a], b) }
+                            }
+                        }
                     }
+                    let group = [a] + zip(rest, same).filter(\.1).map(\.0)
+                    for b in group { taken[b] = true }
                     if group.count > 1 { groups.append(group) }
                 }
             }
         }
-        return groups
+        return progress.isCancelled ? [] : groups
     }
 
     static func image(_ url: URL) throws -> Signature? {
@@ -105,17 +215,17 @@ enum Media {
         context.interpolationQuality = .high
         context.draw(thumb, in: area)
         let bytes = UnsafeRawBufferPointer(start: data, count: side * side * 4)
-        var gray = [Float](repeating: 0, count: side * side), color = [Float](repeating: 0, count: 48)
+        var gray = [Float](repeating: 0, count: side * side), hues = [Float](repeating: 0, count: 768)
         for y in 0..<side { for x in 0..<side {
-            let pixel = (y * side + x) * 4, cell = (y * 4 / side * 4 + x * 4 / side) * 3
+            let pixel = (y * side + x) * 4, cell = y / 2 * 16 + x / 2
             let r = Float(bytes[pixel]) / 255, g = Float(bytes[pixel + 1]) / 255, b = Float(bytes[pixel + 2]) / 255
-            let share = 16 / Float(side * side), middle = (r + g + b) / 3
+            let middle = (r + g + b) / 3
             gray[y * side + x] = 0.299 * r + 0.587 * g + 0.114 * b
-            color[cell] += (r - middle) * share
-            color[cell + 1] += (g - middle) * share
-            color[cell + 2] += (b - middle) * share
+            hues[cell] += (r - middle) / 4
+            hues[cell + 256] += (g - middle) / 4
+            hues[cell + 512] += (b - middle) / 4
         } }
-        return Signature(gray, color: color, measure: log(Double(thumb.width) / Double(thumb.height)), least: 0.01)
+        return Signature(gray, hues: hues, measure: log(Double(thumb.width) / Double(thumb.height)), least: 0.01)
     }
 
     private static let spectrum = vDSP_create_fftsetup(18, FFTRadix(kFFTRadix2))!
