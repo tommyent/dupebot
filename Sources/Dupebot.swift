@@ -11,6 +11,11 @@ import QuickLookUI
     }()
     private var waiting: AnyCancellable?, timer: AnyCancellable?, looked: AnyCancellable?
 
+    func applicationWillFinishLaunching(_ note: Notification) {
+        // While an arrow key is held, the animated scrolling of macOS loses the chosen set: each new preview disturbs it.
+        UserDefaults.standard.register(defaults: ["NSScrollAnimationEnabled": false])
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         timer = Timer.publish(every: 300, on: .main, in: .common).autoconnect().sink { _ in
             let windows = NSApp.windows.filter { $0.isVisible || $0.isMiniaturized }
