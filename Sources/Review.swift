@@ -72,7 +72,7 @@ struct FileReview: View {
                             Text("\(bytes(set.bytes - set.items[0].size)) in extra copies")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                    }.padding(.vertical, 5).tag(set.id).id(set.id)
+                    }.padding(.vertical, 5)
                 }.listStyle(.inset).focused($focused)
                 .onAppear { if let selection { reader.scrollTo(selection, anchor: .center) } }
                 .onChange(of: selection) { id in if let id { reader.scrollTo(id) } }

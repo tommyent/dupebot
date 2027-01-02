@@ -27,7 +27,7 @@ struct Item: Identifiable {
 
     func read<T>(_ body: (Int32) throws -> T) throws -> T {
         let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw CocoaError(.fileReadNoPermission) }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(fd) }
         var s = stat()
         guard fstat(fd, &s) == 0, matches(s) else { throw CocoaError(.fileReadUnknown) }
@@ -50,6 +50,8 @@ struct Options {
     var minimum: Int64 = 1
     var ignored: Set<String> = []
     var extensions: Set<String> = []
+    // What Dupebot itself moved to a folder, by path key. That is no spare copy, and no reason to remove the one that stayed.
+    var aside: [String: Item] = [:]
 }
 
 // One folder can be written as /private/tmp or /tmp, and in any case on most disks. Compares text only: no disk access.
@@ -79,6 +81,8 @@ final class ScannerEngine {
         var seen = Set<Identity>()
         var files = [Item]()
         var pending = roots.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path }
+        let chosen = Set(pending)
+        var online = 0
         let containers = mode == .exact && options.includeContainers
         var tree = FolderIndex()
         var apps = [String: [Item]]()
@@ -95,12 +99,18 @@ final class ScannerEngine {
         while let folder = pending.popLast(), !progress.isCancelled {
             if !ignored.isEmpty {
                 let key = pathKey(folder)
-                if ignored.contains(where: { isPath(key, within: $0) }) { continue }
+                if ignored.contains(where: { isPath(key, within: $0) }) {
+                    if chosen.contains(folder) { fail(folder + " — This folder is on the list to ignore in Scan options.") }
+                    continue
+                }
             }
             let ext = (folder as NSString).pathExtension.lowercased()
             let application = (mode == .apps || containers) && ext == "app"
             if !application && !ext.isEmpty && (packages.contains(ext) ||
-                (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.isPackageKey]))?.isPackage == true) { continue }
+                (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.isPackageKey]))?.isPackage == true) {
+                if chosen.contains(folder) { fail(folder + " — Dupebot doesn’t look inside packages, such as apps and photo libraries.") }
+                continue
+            }
             let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             guard fd >= 0 else { fail(folder + " — " + String(cString: strerror(errno))); continue }
             defer { close(fd) }
@@ -143,17 +153,23 @@ final class ScannerEngine {
                     guard let name = String(bytes: bytes, encoding: .utf8) else { fail(folder); continue }
                     let path = prefix + name
                     if !ignored.isEmpty && ignored.contains(pathKey(path)) { continue }
-                    if type == 2 { pending.append(path); continue }
+                    if type == 2 {
+                        // Everything in /System/Volumes/Data is also in its usual place, where the lists to ignore and to keep know it.
+                        if !Self.bins.contains(name) && path != "/System/Volumes" { pending.append(path) }
+                        continue
+                    }
                     if mode == .apps { continue }
                     guard length >= 76, returned.fileattr & attrs.fileattr != 0 else { fail(path); continue }
                     let size = p.loadUnaligned(fromByteOffset: 68, as: Int64.self)
                     if size < max(1, options.minimum) { continue }
                     if !options.extensions.isEmpty && options.extensions.contains((name as NSString).pathExtension.lowercased()) { continue }
-                    if flags & UInt32(SF_DATALESS) != 0 { fail(path); continue }
+                    let modified = p.loadUnaligned(fromByteOffset: 40, as: timespec.self)
+                    if !options.aside.isEmpty, let file = options.aside[pathKey(path)], file.size == size, file.modified.tv_sec == modified.tv_sec { continue }
+                    if flags & UInt32(SF_DATALESS) != 0 { online += 1; continue }
                     let id = Identity(device: p.loadUnaligned(fromByteOffset: 32, as: Int32.self),
                                       inode: p.loadUnaligned(fromByteOffset: 60, as: UInt64.self))
                     if seen.insert(id).inserted {
-                        files.append(Item(path: path, id: id, size: size, modified: p.loadUnaligned(fromByteOffset: 40, as: timespec.self)))
+                        files.append(Item(path: path, id: id, size: size, modified: modified))
                     }
                 }
             }
@@ -162,6 +178,7 @@ final class ScannerEngine {
                 tree.directories.append((Item(path: folder, id: directoryID, size: 0, modified: dir.st_mtimespec), entryCount))
             }
         }
+        if online > 0 { fail(online == 1 ? "1 file is only in the cloud and was skipped." : "\(online.formatted()) files are only in the cloud and were skipped.") }
         report.count = files.count
         if progress.isCancelled { return report }
         switch mode {
@@ -186,6 +203,8 @@ final class ScannerEngine {
         return report
     }
 
+    // Where a NAS keeps deleted files and old versions. It clears these out by itself, so a copy there is no spare.
+    private static let bins: Set = ["#recycle", "@Recycle", "#snapshot", "@Recently-Snapshot"]
     private static let suffix = try! NSRegularExpression(pattern: #"(?:[ _.-]+copy(?: \d+)?|\s*\(\d{1,3}\))+$"#)
     static func normalized(_ name: String) -> String {
         let folded = name.folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX")) as NSString
@@ -264,21 +283,21 @@ final class ScannerEngine {
                 return
             }
             // Comparing each file with the first is quickest for a few. Many are hashed once each, side by side.
-            if items.count > 8 {
+            func hashed(_ read: @escaping (Int64) -> Void) {
                 var sets = [Data: [Item]]()
                 let lock = NSLock()
                 DispatchQueue.concurrentPerform(iterations: items.count) { i in
                     if self.progress.isCancelled { return }
                     do {
-                        let key = try self.digest(items[i], read: advance)
+                        let key = try self.digest(items[i], read: read)
                         lock.withLock { sets[key, default: []].append(items[i]) }
                     } catch { self.fail(items[i].path + " — " + error.localizedDescription) }
                 }
                 self.lock.withLock { self.report.groups.append(contentsOf: sets.values.filter { $0.count > 1 }) }
-                return
             }
+            if items.count > 8 { return hashed(advance) }
             var sets = [[Item]]()
-            for file in items {
+            for (n, file) in items.enumerated() {
                 if self.progress.isCancelled { return }
                 var left = sets.isEmpty ? 0 : file.size
                 let tick = { (n: Int64) -> Bool in
@@ -290,7 +309,11 @@ final class ScannerEngine {
                     if let i = try sets.firstIndex(where: { try Self.identical($0[0], file, tick: tick) }) {
                         sets[i].append(file)
                     } else { sets.append([file]) }
-                } catch { self.fail(file.path + " — " + error.localizedDescription) }
+                } catch {
+                    // Either of the two can be the one that doesn't read. Read each file by itself to tell.
+                    advance(left + file.size * Int64(items.count - 1 - n))
+                    return hashed { _ in }
+                }
                 advance(left)
             }
             self.lock.withLock { self.report.groups.append(contentsOf: sets.filter { $0.count > 1 }) }

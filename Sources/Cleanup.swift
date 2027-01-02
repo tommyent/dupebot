@@ -3,12 +3,17 @@ import Foundation
 struct Relocation: Identifiable, Codable {
     let file: Item
     let destination: URL
+    let volume: String?
     var date = Date()
     var id: String { destination.path }
 
-    init(file: Item, destination: URL) { self.file = file; self.destination = destination }
+    init(file: Item, destination: URL) {
+        self.file = file
+        self.destination = destination
+        volume = Cleanup.volume(destination.path)
+    }
 
-    private enum Key: String, CodingKey { case from, to, date, size, seconds, nanoseconds, device, inode }
+    private enum Key: String, CodingKey { case from, to, date, size, seconds, nanoseconds, device, inode, volume }
     init(from decoder: Decoder) throws {
         let box = try decoder.container(keyedBy: Key.self)
         file = Item(path: try box.decode(String.self, forKey: .from),
@@ -17,6 +22,7 @@ struct Relocation: Identifiable, Codable {
                     modified: timespec(tv_sec: try box.decode(Int.self, forKey: .seconds), tv_nsec: try box.decode(Int.self, forKey: .nanoseconds)))
         destination = URL(fileURLWithPath: try box.decode(String.self, forKey: .to), isDirectory: false)
         date = try box.decode(Date.self, forKey: .date)
+        volume = try box.decodeIfPresent(String.self, forKey: .volume)
     }
     func encode(to encoder: Encoder) throws {
         var box = encoder.container(keyedBy: Key.self)
@@ -28,6 +34,7 @@ struct Relocation: Identifiable, Codable {
         try box.encode(file.modified.tv_nsec, forKey: .nanoseconds)
         try box.encode(file.id.device, forKey: .device)
         try box.encode(file.id.inode, forKey: .inode)
+        try box.encodeIfPresent(volume, forKey: .volume)
     }
 }
 
@@ -86,11 +93,11 @@ enum Cleanup {
     // them: defaults write com.tommyent.dupebot DeletionVolumes -array <volume UUID or server/share>
     static let approved = Set(UserDefaults.standard.stringArray(forKey: "DeletionVolumes") ?? [])
 
-    static func volume(_ file: Item) -> String? {
+    static func volume(_ path: String) -> String? {
         var info = statfs()
-        guard statfs(file.path, &info) == 0 else { return nil }
+        guard statfs(path, &info) == 0 else { return nil }
         if info.f_flags & UInt32(MNT_LOCAL) != 0 {
-            return try? file.url.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
+            return try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString
         }
         let type = withUnsafeBytes(of: &info.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         guard type == "smbfs" else { return nil }
@@ -103,20 +110,32 @@ enum Cleanup {
 
     static func current(_ item: Item) -> Bool {
         var s = stat()
-        return lstat(item.path, &s) == 0 && item.matches(s) && s.st_nlink == 1
+        return lstat(item.path, &s) == 0 && item.matches(s)
+    }
+
+    private static func unchanged(_ file: Item, _ keeper: Item) throws {
+        guard current(file) else { throw failure(.ESTALE, "This file changed after the scan, or it is gone. Scan again to see it as it is now.") }
+        guard current(keeper) else { throw failure(.ESTALE, "Left in place, because the copy to keep changed after the scan, or it is gone: " + keeper.path) }
     }
 
     private static func verify(_ file: Item, _ keeper: Item, exact: Bool) throws {
-        guard current(file), current(keeper) else { throw CocoaError(.fileReadUnknown) }
+        try unchanged(file, keeper)
+        // The kept copy may have a second name. It is still another file than the one that goes.
+        var s = stat()
+        guard lstat(file.path, &s) == 0, s.st_nlink == 1 else {
+            throw failure(.EMLINK, "This file has a second name on the same disk (a hard link), so removing it would free no space. It was left in place.")
+        }
         if exact {
             let fork = getxattr(file.path, "com.apple.ResourceFork", nil, 0, 0, XATTR_NOFOLLOW)
             guard fork == 0 || (fork < 0 && (errno == ENOATTR || errno == ENOTSUP)) else {
                 throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey:
                     "Couldn’t rule out extra data in the resource fork. Both files were left in place."])
             }
-            guard try ScannerEngine.identical(file, keeper) else { throw CocoaError(.fileReadUnknown) }
+            guard try ScannerEngine.identical(file, keeper) else {
+                throw failure(.ESTALE, "Left in place, because it is no longer the same as the copy to keep: " + keeper.path)
+            }
         }
-        guard current(file), current(keeper) else { throw CocoaError(.fileReadUnknown) }
+        try unchanged(file, keeper)
     }
 
     static func move(_ file: Item, keeping keeper: Item, exact: Bool, folder: URL?,
@@ -152,7 +171,7 @@ enum Cleanup {
         } catch {
             // A share mounted under two names shows one file as two copies with the same file number.
             guard trash == nil, current(file), current(keeper), file.id.inode != keeper.id.inode,
-                  let id = volume(file), volumes.contains(id) else { throw error }
+                  let id = volume(file.path), volumes.contains(id) else { throw error }
             throw TrashRefusal(file, keeper, error)
         }
         guard let trash else { throw CocoaError(.fileWriteUnknown) }
@@ -162,7 +181,7 @@ enum Cleanup {
     static func deleteConfirmed(_ refusal: TrashRefusal, protected: [String],
                                 volumes: Set<String> = approved) throws {
         let file = refusal.file, keeper = refusal.keeper
-        guard let id = volume(file), volumes.contains(id),
+        guard let id = volume(file.path), volumes.contains(id),
               !protected.contains(where: { isPath(pathKey(file.path), within: pathKey($0)) })
         else { throw CocoaError(.fileWriteNoPermission) }
         let parent = open(file.url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -203,6 +222,12 @@ enum Cleanup {
     static func gone(_ move: Relocation) -> Bool {
         var s = stat()
         guard lstat(move.destination.path, &s) != 0, errno == ENOENT else { return false }
+        if let drive = move.volume {
+            // Another card can have the same name. Ask the nearest folder that is there which drive it is on.
+            var folder = move.destination.deletingLastPathComponent()
+            while folder.path != "/", lstat(folder.path, &s) != 0 { folder.deleteLastPathComponent() }
+            return volume(folder.path) == drive
+        }
         let parts = move.destination.pathComponents
         return parts.count < 3 || parts[1] != "Volumes" || lstat("/Volumes/" + parts[2], &s) == 0
     }

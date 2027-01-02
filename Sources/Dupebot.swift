@@ -2,12 +2,25 @@ import SwiftUI
 import Combine
 import QuickLook
 
-@main struct Dupebot: App {
-    @StateObject private var library: Library = {
+@MainActor final class Delegate: NSObject, NSApplicationDelegate {
+    static let library: Library = {
         let library = Library(journal: .standard)
         library.roots = UserDefaults.standard.stringArray(forKey: "roots") ?? []
         return library
     }()
+    private var waiting: AnyCancellable?
+
+    // Quitting halfway could leave part of a file on a camera card, or a moved file that Restore doesn't know.
+    func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
+        guard Self.library.moving else { return .terminateNow }
+        waiting = Self.library.$moving.first { !$0 }.receive(on: DispatchQueue.main).sink { _ in app.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+}
+
+@main struct Dupebot: App {
+    @NSApplicationDelegateAdaptor private var delegate: Delegate
+    @StateObject private var library = Delegate.library
     var body: some Scene {
         Window(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Dupebot", id: "main") {
             FinderView().environmentObject(library)
@@ -68,6 +81,8 @@ struct FinderView: View {
                 Divider()
                 if model.scanner != nil && model.groups.isEmpty {
                     if let scanner = model.scanner { ScanStatus(progress: scanner).frame(maxWidth: .infinity, maxHeight: .infinity) }
+                } else if model.moving && model.groups.isEmpty {
+                    ProgressView("Restoring files…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if model.groups.isEmpty {
                     empty
                 } else {
@@ -161,11 +176,11 @@ struct FinderView: View {
                                         .background(model.page.kind == kind ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 7))
                                         .foregroundStyle(model.page.kind == kind ? Color.white : Color.primary)
                                         .contentShape(Rectangle())
-                                }.buttonStyle(.plain).help("\(total.count) sets · Click to filter results")
+                                }.buttonStyle(.plain).help((total.count == 1 ? "1 set" : "\(total.count) sets") + " · Click to filter results")
                             }
                         }
                         if model.mode == .exact {
-                            Text("Space taken by extra copies. Folders repeat files counted above. Applications shows how many sets.")
+                            Text("Size of the extra copies. Folders repeat files counted above. Applications shows how many sets.")
                                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 4)
                         }
                         Divider().padding(.vertical, 8)

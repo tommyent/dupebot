@@ -20,9 +20,9 @@ enum Media {
             self.hues = hues
             color = coarse(hues)
             self.measure = measure
-            // A light in the dark looks like a crop of any other light in the dark.
+            // A light in the dark or a word on a plain ground looks like a crop of others of its kind.
             let spread = 1 / vDSP.sumOfSquares(vDSP.multiply(shape, shape))
-            soft = hues.isEmpty || spread < 64 ? [] : pattern(blurred(shape), least: 0) ?? []
+            soft = hues.isEmpty || spread < 120 ? [] : pattern(blurred(shape), least: 0) ?? []
         }
     }
 
@@ -34,8 +34,8 @@ enum Media {
 
     static func find(_ files: [Item], mode: Mode, progress: Progress) -> Report {
         let formats: Set<String> = mode == .images
-            ? ["png","jpg","jpeg","heif","heic","tif","tiff","gif","webp","bmp","dng","avif"]
-            : ["mp3","wav","aif","aiff","flac","m4a","aac","caf","alac"]
+            ? ["png","jpg","jpeg","heif","heic","tif","tiff","gif","webp","bmp","dng","avif","psd","jp2","jxl"]
+            : ["mp3","wav","aif","aiff","aifc","flac","m4a","m4b","m4r","aac","caf","alac","ogg","oga","opus"]
         // Path order, so the same files always give the same sets.
         let items = files.filter { formats.contains(($0.name as NSString).pathExtension.lowercased()) }.sorted { $0.path < $1.path }
         progress.begin(mode == .images ? "Looking at pictures" : "Listening to tracks", total: Int64(items.count))
@@ -51,7 +51,7 @@ enum Media {
                     progress.completedUnitCount += 1
                     switch outcome {
                     case .success(let signature): found[index] = signature.map { (item, $0) }
-                    case .failure: result.errors.append(item.path)
+                    case .failure: result.errors.append(item.path + " — macOS can’t open this file. It may be damaged.")
                     }
                 }
             }
@@ -64,7 +64,8 @@ enum Media {
     }
 
     static func alike(_ a: Signature, _ b: Signature, mode: Mode) -> Bool {
-        if mode == .audio { return abs(a.measure - b.measure) <= 1 }
+        // A short loop or note has little to tell it from others in the same tempo or pitch, so it has to match better.
+        if mode == .audio { return abs(a.measure - b.measure) <= 1 && (min(a.measure, b.measure) >= 40 || vDSP.dot(a.shape, b.shape) >= 0.9) }
         return abs(a.measure - b.measure) < 0.06 && vDSP.maximumMagnitude(vDSP.subtract(a.color, b.color)) < 0.06
     }
     static func limit(_ mode: Mode) -> Float { mode == .images ? 0.92 : 0.67 }
@@ -160,42 +161,59 @@ enum Media {
         return mixed(mixed(grid, 1) { $0 % side }, side) { $0 / side }
     }
 
-    // Each file joins the first set whose first file it matches. All scores come from one matrix product per block.
+    // Each file joins the first set whose first file it matches. A file left alone then joins the set of the file it is
+    // most like, as a small copy of a crop can match the crop and not the full picture.
     private static func sets(_ list: [Signature], mode: Mode, progress: Progress) -> [[Int]] {
-        guard let width = list.first?.shape.count else { return [] }
         // Pictures that are only a little alike get a second look, as one may be a crop of the other.
-        let count = list.count, block = 256, least = limit(mode), lowest = mode == .images ? 0.3 : least
-        let rows = list.flatMap(\.shape)
-        var columns = [Float](repeating: 0, count: rows.count)
-        vDSP_mtrans(rows, 1, &columns, 1, vDSP_Length(width), vDSP_Length(count))
-        var scores = [Float](repeating: 0, count: block * count)
-        var taken = [Bool](repeating: false, count: count), groups = [[Int]]()
-        for start in stride(from: 0, to: count, by: block) {
-            if progress.isCancelled { return [] }
-            let size = min(block, count - start)
-            rows.withUnsafeBufferPointer {
-                vDSP_mmul($0.baseAddress! + start * width, 1, columns, 1, &scores, 1, vDSP_Length(size), vDSP_Length(count), vDSP_Length(width))
-            }
-            scores.withUnsafeBufferPointer { scores in
-                for a in start..<start + size where !taken[a] && !progress.isCancelled {
-                    var rest = [Int]()
-                    let row = (a - start) * count
-                    for b in a + 1..<max(a + 1, count) where scores[row + b] >= lowest && !taken[b] { rest.append(b) }
-                    var same = rest.map { scores[row + $0] >= least && alike(list[a], list[$0], mode: mode) }
-                    if mode == .images && same.contains(false) {
-                        let ways = ways(list[a].soft)
-                        same.withUnsafeMutableBufferPointer { same in
-                            DispatchQueue.concurrentPerform(iterations: rest.count) {
-                                let b = list[rest[$0]]
-                                if !same[$0] && near(ways, b.soft) { same[$0] = cropped(list[a], b) }
-                            }
-                        }
+        let least = limit(mode), lowest = mode == .images ? 0.3 : least
+        func matches(_ a: Int, _ rest: [Int], _ scores: [Float]) -> [Int] {
+            var same = zip(rest, scores).map { $1 >= least && alike(list[a], list[$0], mode: mode) }
+            if mode == .images && same.contains(false) {
+                let ways = ways(list[a].soft)
+                same.withUnsafeMutableBufferPointer { same in
+                    DispatchQueue.concurrentPerform(iterations: rest.count) {
+                        let b = list[rest[$0]]
+                        if !same[$0] && near(ways, b.soft) { same[$0] = cropped(list[a], b) }
                     }
-                    let group = [a] + zip(rest, same).filter(\.1).map(\.0)
-                    for b in group { taken[b] = true }
-                    if group.count > 1 { groups.append(group) }
                 }
             }
+            return zip(rest, same).filter(\.1).map(\.0)
+        }
+        // All scores of some files against others come from one matrix product per block.
+        func compare(_ files: [Int], _ others: [Int], _ body: (Int, UnsafeBufferPointer<Float>.SubSequence) -> Void) {
+            guard let width = list.first?.shape.count, !files.isEmpty, !others.isEmpty else { return }
+            let count = others.count, block = 256
+            let rows = files.flatMap { list[$0].shape }
+            var columns = others.flatMap { list[$0].shape }
+            vDSP_mtrans(columns, 1, &columns, 1, vDSP_Length(width), vDSP_Length(count))
+            var scores = [Float](repeating: 0, count: block * count)
+            for start in stride(from: 0, to: files.count, by: block) where !progress.isCancelled {
+                let size = min(block, files.count - start)
+                rows.withUnsafeBufferPointer {
+                    vDSP_mmul($0.baseAddress! + start * width, 1, columns, 1, &scores, 1, vDSP_Length(size), vDSP_Length(count), vDSP_Length(width))
+                }
+                scores.withUnsafeBufferPointer { scores in
+                    for n in 0..<size where !progress.isCancelled { body(files[start + n], scores[n * count..<(n + 1) * count]) }
+                }
+                progress.completedUnitCount = Int64(files[start + size - 1] + 1)
+            }
+        }
+        var home = [Int?](repeating: nil, count: list.count), groups = [[Int]]()
+        progress.begin(mode == .images ? "Comparing pictures" : "Comparing tracks", total: Int64(list.count))
+        compare(Array(list.indices), Array(list.indices)) { a, scores in
+            guard home[a] == nil else { return }
+            let rest = (a + 1..<max(a + 1, list.count)).filter { scores[scores.startIndex + $0] >= lowest && home[$0] == nil }
+            let group = matches(a, rest, rest.map { scores[scores.startIndex + $0] })
+            guard !group.isEmpty else { return }
+            for b in [a] + group { home[b] = groups.count }
+            groups.append([a] + group)
+        }
+        let members = list.indices.filter { home[$0] != nil }
+        compare(list.indices.filter { home[$0] == nil }, members) { a, scores in
+            let rest = members.indices.filter { scores[scores.startIndex + $0] >= lowest }
+            let found = Set(matches(a, rest.map { members[$0] }, rest.map { scores[scores.startIndex + $0] }))
+            guard let best = rest.filter({ found.contains(members[$0]) }).max(by: { scores[scores.startIndex + $0] < scores[scores.startIndex + $1] }) else { return }
+            groups[home[members[best]]!].append(a)
         }
         return progress.isCancelled ? [] : groups
     }
@@ -203,22 +221,30 @@ enum Media {
     static func image(_ url: URL) throws -> Signature? {
         let side = 32, options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: side * 3]
+        // Animations and scans of several pages often start alike, so those are compared by the one in the middle.
+        let several = ["gif", "tif", "tiff"].contains(url.pathExtension.lowercased())
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let thumb = CGImageSourceCreateThumbnailAtIndex(source, several ? CGImageSourceGetCount(source) / 2 : 0, options as CFDictionary),
               let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,
                                       bytesPerRow: side * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
               let data = context.data else { throw CocoaError(.fileReadCorruptFile) }
         let area = CGRect(x: 0, y: 0, width: side, height: side)
-        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        context.fill(area)
         context.interpolationQuality = .high
         context.draw(thumb, in: area)
         let bytes = UnsafeRawBufferPointer(start: data, count: side * side * 4)
+        // What is transparent counts as white, or as black behind a white logo.
+        var light: Float = 0, cover: Float = 0
+        for pixel in stride(from: 0, to: bytes.count, by: 4) {
+            light += Float(bytes[pixel]) + Float(bytes[pixel + 1]) + Float(bytes[pixel + 2])
+            cover += 3 * Float(bytes[pixel + 3])
+        }
+        let ground: Float = light > 0.8 * cover ? 0 : 1
         var gray = [Float](repeating: 0, count: side * side), hues = [Float](repeating: 0, count: 768)
         for y in 0..<side { for x in 0..<side {
             let pixel = (y * side + x) * 4, cell = y / 2 * 16 + x / 2
-            let r = Float(bytes[pixel]) / 255, g = Float(bytes[pixel + 1]) / 255, b = Float(bytes[pixel + 2]) / 255
+            let behind = ground * (1 - Float(bytes[pixel + 3]) / 255)
+            let r = Float(bytes[pixel]) / 255 + behind, g = Float(bytes[pixel + 1]) / 255 + behind, b = Float(bytes[pixel + 2]) / 255 + behind
             let middle = (r + g + b) / 3
             gray[y * side + x] = 0.299 * r + 0.587 * g + 0.114 * b
             hues[cell] += (r - middle) / 4
@@ -235,8 +261,9 @@ enum Media {
         let file = try AVAudioFile(forReading: url)
         let rate = file.processingFormat.sampleRate, channels = Int(file.processingFormat.channelCount)
         // A damaged header can claim any rate, even one that is not a number.
-        guard (4000..<380_000).contains(rate) else { throw CocoaError(.fileReadCorruptFile) }
-        let length = Int(rate * 0.68), points = 16, notes = 48
+        guard (4000...384_000).contains(rate) else { throw CocoaError(.fileReadCorruptFile) }
+        // A quarter of a very short sound, so that there is something to hear change along it.
+        let length = min(Int(rate * 0.68), max(2, Int(file.length / 4))), points = 16, notes = 48
         guard file.length > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(length)),
               let samples = buffer.floatChannelData else { throw CocoaError(.fileReadCorruptFile) }

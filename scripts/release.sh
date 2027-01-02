@@ -17,6 +17,7 @@ INPUTS=(Sources Dupebot.icon Info.plist build.sh scripts)    # what a release is
 ENTITLEMENTS=                             # the app's .entitlements file, or empty for none
 NEEDS=()                                  # entitlements the app must carry, e.g. (com.apple.security.device.audio-input)
 build() {                                 # $1: where the built app must end up
+    [[ ! -e .build/Dupebot.app ]] || fail "put .build/Dupebot.app in the Trash first: an earlier build can have left files in it"
     zsh build.sh
     ditto .build/Dupebot.app "$1"
 }

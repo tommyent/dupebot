@@ -36,7 +36,10 @@ enum PreviewContent {
                 text = value
             }
             if ext == "csv" || ext == "tsv" {
-                return .table(records(text, separator: ext == "csv" ? "," : "\t"))
+                // Where a comma is the decimal sign, a CSV file has semicolons between its cells.
+                let first = text.prefix { !$0.isNewline }
+                let semicolons = first.filter { $0 == ";" }.count > first.filter { $0 == "," }.count
+                return .table(records(text, separator: ext == "tsv" ? "\t" : semicolons ? ";" : ","))
             }
             return .text(text, item.size > count)
         }) ?? .icon
@@ -46,7 +49,7 @@ enum PreviewContent {
         var result = [[String]](), row = [String](), cell = ""
         var quoted = false, chars = text.makeIterator()
         while let c = chars.next(), result.count < 50 {
-            if c == "\"" {
+            if c == "\"" && (quoted || cell.isEmpty) {
                 if quoted {
                     var look = chars
                     if look.next() == "\"" { cell.append(c); chars = look; continue }
@@ -147,7 +150,7 @@ struct InlinePreview: View {
                             Image(systemName: "archivebox.fill").foregroundStyle(.orange)
                             Text("ZIP archive").bold()
                             Spacer()
-                            Text(entries.count < count ? "First \(entries.count) of \(count) entries" : "\(count) entries")
+                            Text(entries.count < count ? "First \(entries.count) of \(count) entries" : count == 1 ? "1 entry" : "\(count) entries")
                         }
                         Divider()
                         ScrollView {

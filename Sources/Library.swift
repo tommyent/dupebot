@@ -17,7 +17,7 @@ extension Mode {
         switch self {
         case .exact: "doc.on.doc"
         case .name: "textformat"
-        case .fuzzy: "character.magnify"
+        case .fuzzy: "text.magnifyingglass"
         case .size: "internaldrive"
         case .images: "photo.on.rectangle"
         case .audio: "waveform"
@@ -280,8 +280,14 @@ struct DeletionReview: Identifiable {
     func add(_ urls: [URL]) {
         guard !busy else { return }
         let count = roots.count
-        for url in urls where url.isFileURL && !roots.contains(url.path) { roots.append(url.path) }
+        // A link counts as the folder it leads to, as in Finder.
+        let folders = urls.filter(\.isFileURL).map { $0.resolvingSymlinksInPath().path }.filter {
+            var folder = ObjCBool(false)
+            return FileManager.default.fileExists(atPath: $0, isDirectory: &folder) && folder.boolValue
+        }
+        for path in folders where !roots.contains(path) { roots.append(path) }
         if roots.count != count { clear() }
+        if folders.isEmpty { status = "Only folders can be scanned" }
     }
     func choose(_ action: @escaping ([URL]) -> Void, multiple: Bool = true, files: Bool = false) {
         let panel = NSOpenPanel()
@@ -298,7 +304,8 @@ struct DeletionReview: Identifiable {
         let locations = roots, method = mode
         let excluded = extensions.lowercased().split(whereSeparator: { $0 == "," || $0.isWhitespace })
             .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
-        let opts = Options(includeContainers: true, minimum: Int64(min(1_000_000_000, max(0, minimum))) * 1024, ignored: Set(ignored), extensions: Set(excluded))
+        let opts = Options(includeContainers: true, minimum: Int64(min(1_000_000_000, max(0, minimum))) * 1024, ignored: Set(ignored), extensions: Set(excluded),
+                           aside: Dictionary(moves.map { (pathKey($0.destination.path), $0.file) }, uniquingKeysWith: { $1 }))
         let previous = automatic ? Set(groups.flatMap { $0.items.map(\.id) }) : []
         DispatchQueue.global(qos: .userInitiated).async {
             let start = Date()
@@ -459,7 +466,8 @@ struct DeletionReview: Identifiable {
     private func forget(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         moves.removeAll { ids.contains($0.id) }
-        do { try journal?.replace(moves) } catch { errors.append(Issue(file: nil, message: error.localizedDescription)) }
+        // From the file, not from memory: another Dupebot that is open can have added to it.
+        do { if let journal { try journal.replace(journal.load().filter { !ids.contains($0.id) }) } } catch { errors.append(Issue(file: nil, message: error.localizedDescription)) }
     }
 
     // Drops files that can't come back, such as after emptying the Trash. A sleeping drive can take a while to answer.

@@ -61,8 +61,11 @@ Nothing moves until you confirm. Matching folders and apps are shown for review 
 
 ## Good to know
 
-- Dupebot skips hidden files, empty files, files that are only in the cloud, and the contents of packages such as photo libraries.
+- Dupebot skips hidden files, empty files, files that are only in the cloud, the contents of packages such as photo libraries, and the folders where a NAS keeps deleted files. It also skips what it moved to a folder itself.
+- A folder with hidden files, empty files, packages or links in it isn't listed as a matching folder. The duplicates inside it are.
+- A copy you made in Finder on the same drive can share its space with the original. Removing it then frees less than its size.
 - Many network drives have no Trash. Dupebot can scan them, but leaves their files in place.
+- On ExFAT and FAT drives, such as most camera cards, **Move to Folder…** isn't available. **Restore Files…** copies a file back there and leaves the other copy in the Trash.
 - **Similar images** finds a copy with a few percent cropped off. It can miss one with more than that cut away.
 - **Monitor every 5 min** scans again while the window is open. Closing the window quits Dupebot.
 

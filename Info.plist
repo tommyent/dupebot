@@ -13,6 +13,9 @@
 <key>CFBundleIconName</key><string>Dupebot</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSDesktopFolderUsageDescription</key><string>Scan the folders you choose on your Desktop.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>Scan the folders you choose in Documents.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>Scan the folders you choose in Downloads.</string>
 <key>NSNetworkVolumesUsageDescription</key><string>Scan the folders you choose on network drives.</string>
 <key>NSRemovableVolumesUsageDescription</key><string>Scan the folders you choose on external drives.</string>
 </dict></plist>
